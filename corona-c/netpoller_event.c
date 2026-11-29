@@ -2,6 +2,8 @@
 #include <event2/event.h>
 #include <event2/thread.h>
 #include <event2/dns.h>
+#include <errno.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -35,7 +37,14 @@ typedef struct netpoller {
 static netpoller* gnpl__ = 0;
 
 static void netpoller_logcb(int severity, const char *msg) {
-    // linfo("lvl=%d msg=%s\n", severity, msg);
+    // libevent 的 kevent/changelist 报错此前被完全吞掉，现场无法判断空转来源；
+    // 只放行 WARN/ERR 并按 3 秒节流，避免异常时日志本身变成热点。
+    if (severity < EVENT_LOG_WARN) return;
+    static time_t s_last = 0;
+    time_t now = time(NULL);
+    if (now - s_last < 3) return;
+    s_last = now;
+    lwarn("libevent(%d) %s\n", severity, msg != nilptr ? msg : "");
 }
 void netpoller_use_threads() {
     evthread_use_pthreads();
@@ -59,6 +68,22 @@ netpoller* netpoller_new() {
     return np;
 }
 
+static void netpoller_heartbeat_cb(evutil_socket_t fd, short what, void* arg) {
+    netpoller* np = (netpoller*)arg;
+    (void)fd;
+    (void)what;
+
+    // 沿用原来的 586ms 唤醒节拍；每 9 拍打印一次 base 里的事件数，
+    // 用于区分“kevent 立即返回”和“确实有持续 ready 的 fd”。
+    static int64_t tick = 0;
+    if ((tick++ % 9) == 0) {
+        // 用 WARN 级别输出：默认日志级别会过滤 INFO，现场需要能直接看到。
+        lwarn("np tick added=%d active=%d\n",
+              event_base_get_num_events(np->loop, EVENT_BASE_COUNT_ADDED),
+              event_base_get_num_events(np->loop, EVENT_BASE_COUNT_ACTIVE));
+    }
+}
+
 void netpoller_loop() {
     netpoller* np = gnpl__;
     assert(np != 0);
@@ -67,18 +92,29 @@ void netpoller_loop() {
     tv.tv_sec =  0;
     tv.tv_usec = 586000;
 
-    for (int64_t no = 0;; no ++) {
-        // int rv = event_base_dispatch(np->loop);
-        int flags = EVLOOP_NO_EXIT_ON_EMPTY;
-        // flags = 0;
-        // int rv = event_base_loop(np->loop, flags);
-        int rv = event_base_loopexit(np->loop, &tv);
-        event_base_dispatch(np->loop);
-        if (no % 9 == 0) {
-			linfo("ohno, rv=%d, evlo reset %ld\n", rv, no);
-		}
-        // event_base_dump_events(np->loop, stdout);
-        assert(rv == 0); // always 0, or must OOM
+    // 持久心跳，取代每轮 loopexit 挂一次性 timer：kqueue 上不再反复
+    // EV_ADD/EV_DELETE 同一个 timer。
+    struct event* hb = event_new(np->loop, -1, EV_PERSIST,
+                                 netpoller_heartbeat_cb, np);
+    assert(hb != 0);
+    int rv = event_add(hb, &tv);
+    assert(rv == 0);
+
+    for (;;) {
+        rv = event_base_loop(np->loop, EVLOOP_NO_EXIT_ON_EMPTY);
+        // 原代码丢弃 event_base_dispatch 返回值并立刻重试；kqueue 报错时
+        // kevent 会立即返回，形成系统调用级忙循环，栈正好停在那一行。
+        lerror("netpoller_loop exit rv=%d errno=%d\n", rv, errno);
+
+        // 不能用 poll/usleep/nanosleep 退避：iohook.c 里三者都被 hook，
+        // 会触发 fiber 让出逻辑。用 libevent 自己的一次性 1ms timer。
+        struct timeval back = {0, 1000};
+        struct event* retry = evtimer_new(np->loop, netpoller_heartbeat_cb, np);
+        if (retry == nilptr) return;
+        evtimer_add(retry, &back);
+        int brv = event_base_loop(np->loop, 0);
+        event_free(retry);
+        if (brv != 0) return;
     }
     assert(1==2);
 }

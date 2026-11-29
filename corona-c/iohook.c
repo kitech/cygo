@@ -719,7 +719,7 @@ int __poll(struct pollfd fds[], nfds_t nfds, int timeout)
         }
         int rv = poll_f(fds, nfds, 0);
         int eno = rv < 0 ? errno : 0;
-        int qval = crn_getiocq(fds[0].fd, 0);
+        int qval = nfds > 0 ? crn_getiocq(fds[0].fd, 0) : 0;
         // linfo("i=%d %d fd0=%d timeo=%d rv=%d qval=%d\n", i, nfds, fds[0].fd, timeout, rv, qval);
         if (rv > 0) {
             // when clear
