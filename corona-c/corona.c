@@ -33,6 +33,12 @@
 #include <coronapriv.h>
 #include "crnpub.h"
 
+// gcsp_corrector.c 在本文件末尾（crn_init_intern 前）被 include，
+// 其内定义的 crn_sp_cache_self() 需在此前向声明。各 machine 线程入口在
+// 正常上下文调用它缓存栈边界，避免 GC 停世界的回调里再调用
+// pthread_getattr_np（原因见 gcsp_corrector.c 的注释）。
+static void crn_sp_cache_self();
+
 #define dftstksz (128*1024)
 // const int dftstksz = 128*1024;
 const int dftstkusz = dftstksz/8; // unit size by sizeof(void*)
@@ -1000,6 +1006,7 @@ void* crn_procer_netpoller(void*arg) {
     GC_get_stack_base(&stksb);
     // GC_register_my_thread(&stksb);
     mc->gchandle = GC_get_my_stackbottom(&mc->stksb);
+    crn_sp_cache_self();
     ltrace("%d, %d\n", mc->id, gettid());
     crn_procer_setname(mc->id);
 
@@ -1020,6 +1027,7 @@ static void* crn_procer1(void*arg) {
     GC_get_stack_base(&stksb);
     // GC_register_my_thread(&stksb);
     mc->gchandle = GC_get_my_stackbottom(&mc->stksb);
+    crn_sp_cache_self();
     // linfo("%d %d\n", mc->id, gettid());
     crn_procer_setname(mc->id);
     crn_set_inited(gnr__, true);
@@ -1297,6 +1305,7 @@ static void* crn_procerx(void*arg) {
     GC_get_stack_base(&mc->stksb);
     // GC_register_my_thread(&mc->stksb);
     mc->gchandle = GC_get_my_stackbottom(&mc->stksb);
+    crn_sp_cache_self();
     if (crn_thread_createcb != 0) {
         crn_thread_createcb((void*)(uintptr_t)mc->id);
     }
@@ -1970,6 +1979,8 @@ void crn_init_intern() {
     #else
     GC_set_sp_corrector(crn_sp_corrector);
     assert(GC_get_sp_corrector()!=0);
+    // 主线程也可能跑 fiber：同样在正常上下文预先缓存栈边界
+    crn_sp_cache_self();
     #endif
     crn_gc_set_nprocs(1); // GC_NPROCS=1
     // GC_set_find_leak(1);
