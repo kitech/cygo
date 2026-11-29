@@ -1774,15 +1774,34 @@ static void crn_rebind_libc_symbols(void)
     void *header = (void *)_dyld_get_image_header(0);
     if (!header) return;
 
-    struct rebinding rbs[4] = {
+    struct rebinding rbs[] = {
         { "sleep", (void *)sleep, (void **)&sleep_f },
         { "usleep", (void *)usleep, (void **)&usleep_f },
         { "nanosleep", (void *)nanosleep, (void **)&nanosleep_f },
         { "poll", (void *)poll, (void **)&poll_f },
+        { "select", (void *)select, (void **)&select_f },
+        { "pselect", (void *)pselect, (void **)&pselect_f },
+        { "accept", (void *)accept, (void **)&accept_f },
+        { "read", (void *)read, (void **)&read_f },
+        { "recv", (void *)recv, (void **)&recv_f },
+        { "recvfrom", (void *)recvfrom, (void **)&recvfrom_f },
+        { "recvmsg", (void *)recvmsg, (void **)&recvmsg_f },
+        { "write", (void *)write, (void **)&write_f },
+        { "writev", (void *)writev, (void **)&writev_f },
+        { "send", (void *)send, (void **)&send_f },
+        { "sendto", (void *)sendto, (void **)&sendto_f },
+        { "sendmsg", (void *)sendmsg, (void **)&sendmsg_f },
+        { "close", (void *)close, (void **)&close_f },
+        { "fcntl", (void *)fcntl, (void **)&fcntl_f },
+        { "ioctl", (void *)ioctl, (void **)&ioctl_f },
+        { "getsockopt", (void *)getsockopt, (void **)&getsockopt_f },
+        { "setsockopt", (void *)setsockopt, (void **)&setsockopt_f },
+        { "dup", (void *)dup, (void **)&dup_f },
+        { "dup2", (void *)dup2, (void **)&dup2_f },
     };
 
     int rv = rebind_symbols_image(header, _dyld_get_image_vmaddr_slide(0),
-                                  rbs, 4);
+                                  rbs, sizeof(rbs) / sizeof(rbs[0]));
     crn_simlog(LOGLVL_INFO, __FILE__, __LINE__, __func__,
                "fishhook rebind main rv=%d\n", rv);
 }
