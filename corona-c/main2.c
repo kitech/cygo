@@ -49,6 +49,7 @@ extern int eventfd(unsigned int initval, int flags);
 #include "iohook.h"
 
 extern pid_t gettid();
+extern int g_hooked_fncnt;
 
 // ------------------------------------------------------------------ options
 static long g_deadline_ms;
@@ -1252,9 +1253,10 @@ static void stats_dump(void) {
     crn_inner_stats st;
     memset(&st, 0, sizeof(st));
     crn_get_stats(&st);
-    linfo("STATS t=%ld fibers=%d act=%d mem=%d maxstk=%d mch=%d/%d fin=%d\n",
+    linfo("STATS t=%ld fibers=%d act=%d mem=%d maxstk=%d mch=%d/%d fin=%d hooked=%d\n",
           now_ms() / 1000, st.fiber_totcnt, st.fiber_actcnt, st.fiber_totmem,
-          st.maxstksz, st.mch_actcnt, st.mch_totcnt, atomic_load(&g_finished));
+          st.maxstksz, st.mch_actcnt, st.mch_totcnt, atomic_load(&g_finished),
+          st.hooked_fncnt);
 }
 
 static void controller(void* arg) {
@@ -1346,6 +1348,16 @@ int main(void) {
     // (otherwise a fiber stack overflow on those threads dies without markers)
     extern void initHook();
     initHook();
+    {
+        struct timespec ts = {0, 0};
+        g_hooked_fncnt = -1;
+        (void)sleep(0);
+        (void)usleep(0);
+        (void)nanosleep(&ts, 0);
+        (void)poll(0, 0, 0);
+        if (g_hooked_fncnt < 0) g_hooked_fncnt = -g_hooked_fncnt - 1;
+    }
+    linfo("main2: hooked_fncnt=%d tid=%d\n", crn_hooked_fncnt(), gettid());
     linfo("main2: initHook done tid=%d\n", gettid());
     corona* nr0 = crn_new();
     linfo("main2: crn_new ok nr=%p\n", (void*)nr0);

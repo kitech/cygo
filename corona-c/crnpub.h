@@ -15,6 +15,7 @@ typedef struct crn_inner_stats {
     int64_t fiber_totmem;
     int fiber_dtorcnt;
     int maxstksz;
+    int hooked_fncnt;
 } crn_inner_stats;
 
 typedef struct crn_fiber_info {
@@ -45,6 +46,7 @@ extern void crn_sched();
 
 extern void crn_lock_osthread();
 extern void crn_get_stats(crn_inner_stats* st);
+extern int crn_hooked_fncnt(void);
 extern int crn_num_fibers(void);
 
 #endif

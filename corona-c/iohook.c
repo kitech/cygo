@@ -56,6 +56,8 @@ accept_t accept_f = NULL;
 sleep_t sleep_f = NULL;
 usleep_t usleep_f = NULL;
 nanosleep_t nanosleep_f = NULL;
+int g_hooked_fncnt = 0;
+
 close_t close_f = NULL;
 fcntl_t fcntl_f = NULL;
 ioctl_t ioctl_f = NULL;
@@ -754,6 +756,7 @@ int __poll(struct pollfd fds[], nfds_t nfds, int timeout)
 }
 int poll(struct pollfd fds[], nfds_t nfds, int timeout)
 {
+    if (g_hooked_fncnt < 0) g_hooked_fncnt--;
     return __poll(fds, nfds, timeout);
 }
 
@@ -975,6 +978,7 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds,
 
 unsigned int sleep(unsigned int seconds)
 {
+    if (g_hooked_fncnt < 0) g_hooked_fncnt--;
     if (!sleep_f) initHook();
     if (!crn_in_procer()) return sleep_f(seconds);
     // linfo("%d\n", seconds);
@@ -993,6 +997,7 @@ unsigned int sleep(unsigned int seconds)
 
 int usleep(useconds_t usec)
 {
+    if (g_hooked_fncnt < 0) g_hooked_fncnt--;
     if (!usleep_f) initHook();
     if (!crn_in_procer()) return usleep_f(usec);
 
@@ -1036,6 +1041,7 @@ int usleep(useconds_t usec)
 
 int nanosleep(const struct timespec *req, struct timespec *rem)
 {
+    if (g_hooked_fncnt < 0) g_hooked_fncnt--;
     if (!nanosleep_f) initHook();
     if (!crn_in_procer()) return nanosleep_f(req, rem);
 
@@ -1710,6 +1716,8 @@ void initHook()
     isInit = doInitHook();
     (void)isInit;
 }
+
+int crn_hooked_fncnt(void) { return g_hooked_fncnt; }
 
 #ifdef STANDALONE_HOOK
 void main() {

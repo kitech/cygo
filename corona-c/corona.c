@@ -2092,6 +2092,7 @@ static int crn_stats_snap_cb(uintptr_t key, void* val, void* arg) {
 void crn_get_stats(crn_inner_stats* st) {
     corona* nr = gnr__;
     st->version = -3; // -4, -5
+    st->hooked_fncnt = crn_hooked_fncnt();
     st->mch_totcnt = 3;
     st->fiber_dtorcnt = atomic_getint(&nr->instats.fiber_dtorcnt);
     machine* mc = nilptr;
