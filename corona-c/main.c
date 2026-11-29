@@ -21,6 +21,8 @@
 extern fcntl_t fcntl_f;
 extern getsockopt_t getsockopt_f;
 extern setsockopt_t setsockopt_f;
+extern int g_hooked_fncnt;
+extern int crn_hooked_fncnt(void);
 
 #if defined(LIBGO_SYS_Linux) || defined(LIBGO_SYS_Android)
 #include <sys/epoll.h>
@@ -98,6 +100,16 @@ static corona* nr = nilptr;
 
 int main() {
     extern void initHook(); initHook();
+    {
+        struct timespec ts = {0, 0};
+        g_hooked_fncnt = -1;
+        (void)sleep(0);
+        (void)usleep(0);
+        (void)nanosleep(&ts, 0);
+        (void)poll(0, 0, 0);
+        if (g_hooked_fncnt < 0) g_hooked_fncnt = -g_hooked_fncnt - 1;
+    }
+    linfo("main: hooked_fncnt=%d tid=%d\n", crn_hooked_fncnt(), gettid());
     nr = crn_new();
     crn_init(nr);
     crn_wait_init_done(nr);
