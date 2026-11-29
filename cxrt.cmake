@@ -42,6 +42,11 @@ set(corona_c_srcs
 	#	${party3dir}/picoev/picoev_epoll.c
 		)
 
+if(APPLE)
+	include_directories(${party3dir}/fishhook)
+	list(APPEND corona_c_srcs ${party3dir}/fishhook/fishhook.c)
+endif()
+
 # ---- target detection: NDK / Termux / plain Linux|macOS ----
 # No files are created; this only reads CMake variables, environment
 # variables, and compiler predefined macros.

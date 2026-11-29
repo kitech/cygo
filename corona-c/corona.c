@@ -1077,6 +1077,7 @@ static void* crn_procer1(void*arg) {
 	array_remove(mcids, (void*)1, nilptr);
 	array_remove(mcids, (void*)2, nilptr);
         int arr2sz = array_size(mcids);
+        bool no_target = false;
         for (;;) {
 	    if (crnmap_size(mc->grs) == 0) { break; }
             fiber* gr = crn_machine_grtake(mc);
@@ -1136,6 +1137,7 @@ static void* crn_procer1(void*arg) {
                 // try select random one?
                 // 暂时先放回全局队列中吧
                 crn_machine_gradd(mc, gr);
+                no_target = true;
                 break;
             }
 
@@ -1150,6 +1152,20 @@ static void* crn_procer1(void*arg) {
 
         }
         array_destroy(mcids);
+        if (no_target) {
+            pmutex_lock(&mc->pkmu);
+            mc->parking = true;
+            struct timespec ts = {0};
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 10000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec++;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pcond_timedwait(&mc->pkcd, &mc->pkmu, &ts);
+            mc->parking = false;
+            pmutex_unlock(&mc->pkmu);
+        }
     }
     assert(0);
 }
