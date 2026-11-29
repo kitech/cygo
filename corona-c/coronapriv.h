@@ -66,6 +66,9 @@ void netpoller_use_threads();
 // 取消该 fiber 的全部未决 netpoller 事件（destroy 兜底 / poll-select 唤
 // 醒后的兄弟清理）。ev/uv 后端内部经各自线程桥转到 loop 线程执行。
 void netpoller_cancelfiber(fiber* gr);
+// 长生命周期 fiber 的周期回收：只释放已 DONE 的未决事件，不取消任何
+// 尚未触发的 REGD/CLAIMED 事件。由 machine 线程在 yield 返回后调用。
+void netpoller_reapdone(fiber* gr);
 
 // netpoller 未决事件登记（datstu.c 提供无锁操作，三后端共享）。
 // evdata 的首成员必须是 npreg_hdr；注册方 add（fiber 自己的 machine
@@ -86,8 +89,12 @@ void crn_npreg_undo(fiber* gr, void* d);
 int  crn_npreg_claim(void* d);
 void crn_npreg_done(void* d);
 int  crn_npreg_drain(fiber* gr, void (*free_fn)(void* d));
+// 只回收 DONE 条目的变体：长生命周期 fiber 在 yield 后调用，绝不取消
+// REGD/CLAIMED（可能还有未触发的 timer/fd 事件）。见 datstu.c 注释。
+int  crn_npreg_drain_done(fiber* gr, void (*free_fn)(void* d));
 // 给 ev/uv（注册/释放都在 loop 线程）的收集式 drain：见 datstu.c 注释
 int  crn_npreg_take(fiber* gr, void** arr, int cap);
+int  crn_npreg_take_done(fiber* gr, void** arr, int cap);
 
 // ev/uv 后端用：机器线程创建令牌入列并随 job 发往 loop，loop 把自己的
 // watcher 对象挂到 obj 上；唤醒/取消都只碰令牌的原子状态字。

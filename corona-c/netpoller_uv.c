@@ -1152,14 +1152,16 @@ void netpoller_loop() {
  * deadline 在入队时用 uv_hrtime() 绝对化，排队延迟不会拉长 sleep；
  * event 版的 event_add 是相对超时，但同样在 yield 时计算。
  */
-void netpoller_cancelfiber(fiber* gr) {
-    // 机器线程摘令牌（单写者），经 uv_async 桥转 loop 线程释放挂接对象
+// 机器线程摘令牌（单写者），经 uv_async 桥转 loop 线程释放挂接对象。
+// done_only=1 时只摘 DONE 条目（周期回收），绝不取消未触发的事件。
+static void cancel_common(fiber* gr, int done_only) {
     netpoller* np = gnpl__;
     if (np == 0 || gr == nilptr) { return; }
     for (;;) {
         void** arr = crn_raw_malloc(sizeof(void*) * 64);
         if (arr == nilptr) { return; }
-        int n = crn_npreg_take(gr, arr, 64);
+        int n = done_only ? crn_npreg_take_done(gr, arr, 64)
+                          : crn_npreg_take(gr, arr, 64);
         if (n == 0) {
             crn_raw_free(arr);
             return;
@@ -1175,6 +1177,8 @@ void netpoller_cancelfiber(fiber* gr) {
         if (n < 64) { return; }
     }
 }
+void netpoller_cancelfiber(fiber* gr) { cancel_common(gr, 0); }
+void netpoller_reapdone(fiber* gr)    { cancel_common(gr, 1); }
 void netpoller_yieldfd(int64_t fd, int ytype, fiber* gr) {
     netpoller* np = gnpl__;
     assert(np != 0);

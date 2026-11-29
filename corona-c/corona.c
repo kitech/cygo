@@ -1232,6 +1232,12 @@ int crn_sched_run_one(machine* mc, fiber* rungr) {
             pmutex_unlock(l);
             // linfo("unlocked chan lock %p on %d\n", l, rungr->id);
         }
+        // 常驻 fiber 的 evdata 只挂在 gr->nphead 上；netpoller 回调只标记
+        // DONE，原先仅在 fiber 销毁时 drain，常驻 fiber 永不回收，RSS 持续
+        // 增长（feedr -m 9 一小时 +55MB）。每次 yield 回到 machine 线程后
+        // 只回收 DONE 条目；REGD/CLAIMED 原样留链，绝不取消尚未触发的
+        // timer/fd 事件。栈底已在上面恢复，此处释放是安全的。
+        netpoller_reapdone(rungr);
     }
     if (rungr->hclock != nilptr) {
         lerror("holding hclock error %d\n", rungr->id);

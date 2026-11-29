@@ -133,6 +133,12 @@ static void np_ev_free_evdata(void* vd) {
 void netpoller_cancelfiber(fiber* gr) {
     crn_npreg_drain(gr, np_ev_free_evdata);
 }
+// 常驻 fiber 的周期回收：回调已把 evt 释放并置 d->evt=nilptr、标记 DONE，
+// 这里只摘 DONE 条目释放 evdata。REGD/CLAIMED 原样留链，绝不 event_free
+// 尚未触发的事件（那会取消 pending 的 sleep/fd 唤醒）。
+void netpoller_reapdone(fiber* gr) {
+    crn_npreg_drain_done(gr, np_ev_free_evdata);
+}
 
 extern void crn_procer_resume_one(void* cbdata, int ytype, int grid, int mcid);
 

@@ -420,6 +420,29 @@ int crn_npreg_drain(fiber* gr, void (*free_fn)(void* d)) {
     }
     return n;
 }
+// 长生命周期 fiber 用的"只回收已收尾条目"变体。与 crn_npreg_drain 的
+// 关键区别：绝不碰 NPREG_REGD/CLAIMED 条目（它们可能还有未触发的 timer/fd
+// 事件，取消掉会丢唤醒），只摘出 NPREG_DONE 交给 free_fn 释放并原样重链
+// 其余条目。链表仍只由本 fiber 的 machine 线程改；loop 回调不碰 npnext。
+int crn_npreg_drain_done(fiber* gr, void (*free_fn)(void* d)) {
+    int n = 0;
+    void** link = &gr->nphead;
+    while (*link != nilptr) {
+        npreg_hdr* h = (npreg_hdr*)*link;
+        // acquire 配对回调末尾 crn_npreg_done 的 release：看到 DONE 即表示
+        // 回调已 event_free 并拷走全部字段，此后不再触碰 d。
+        int st = __atomic_load_n(&h->npstate, __ATOMIC_ACQUIRE);
+        if (st == NPREG_DONE) {
+            void* taken = *link;
+            *link = h->npnext;   // 先摘链再释放
+            if (free_fn != nilptr) { free_fn(taken); }
+            n++;
+            continue;
+        }
+        link = (void**)&h->npnext;
+    }
+    return n;
+}
 // drain 的"只收集不释放"变体：给注册/释放都必须在 loop 线程做的后端
 // （ev/uv）用。machine 线程把 REGD 条目摘出（CAS 0->DRAINING 抢归属）
 // 放进 arr，调用方再经后端线程桥转给 loop 释放；在途回调置 DYING 跳过
@@ -446,6 +469,25 @@ int crn_npreg_take(fiber* gr, void** arr, int cap) {
         } else if (st == NPREG_DONE) {
             if (n >= cap) { break; }
             // 回调已收尾：obj 已由唤醒路径释放，令牌本体摘除弃置（GC）
+            void* taken = *link;
+            *link = h->npnext;
+            arr[n++] = taken;
+            continue;
+        }
+        link = (void**)&h->npnext;
+    }
+    return n;
+}
+// take 的"只收集已收尾条目"变体：给 ev/uv 的周期回收用，语义同
+// crn_npreg_drain_done，但令牌本体交给 loop 线程的 CANCEL 桥统一弃置。
+int crn_npreg_take_done(fiber* gr, void** arr, int cap) {
+    int n = 0;
+    void** link = &gr->nphead;
+    while (*link != nilptr) {
+        if (n >= cap) { break; }
+        npreg_hdr* h = (npreg_hdr*)*link;
+        int st = __atomic_load_n(&h->npstate, __ATOMIC_ACQUIRE);
+        if (st == NPREG_DONE) {
             void* taken = *link;
             *link = h->npnext;
             arr[n++] = taken;
