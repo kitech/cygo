@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
+#if defined(LIBGO_SYS_Macos)
+# include <mach-o/dyld.h>
+# include <mach-o/loader.h>
+#endif
 #include <fcntl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -1444,6 +1448,7 @@ int eventfd(unsigned int initval, int flags) {
 int pthread_create111(pthread_t *thread, const pthread_attr_t *attr,
                    void *(*start_routine) (void *), void *arg) {
     linfo("ooo %d\n", 123);
+    return 0;
 }
 #endif
 
@@ -1710,10 +1715,61 @@ static int doInitHook()
     return 0;
 }
 
+#if defined(LIBGO_SYS_Macos)
+static void crn_check_macho_fixups(void)
+{
+    const struct mach_header_64 *mh =
+        (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!mh || mh->magic != MH_MAGIC_64) {
+        crn_simlog(LOGLVL_INFO, __FILE__, __LINE__, __func__,
+                   "macho main fixups: skip magic=%08x\n",
+                   mh ? (unsigned)mh->magic : 0u);
+        return;
+    }
+
+    const uint32_t crn_lc_dyld_chained_fixups = 0x80000034u;
+    const uint8_t *cur = (const uint8_t *)mh + sizeof(*mh);
+    int chained = 0;
+    unsigned int la_sz = 0;
+    unsigned int nl_sz = 0;
+
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cur;
+        if (lc->cmd == crn_lc_dyld_chained_fixups) chained = 1;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg =
+                (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, SEG_DATA) == 0 ||
+                strcmp(seg->segname, "__DATA_CONST") == 0) {
+                const struct section_64 *sect =
+                    (const struct section_64 *)(seg + 1);
+                for (uint32_t j = 0; j < seg->nsects; j++, sect++) {
+                    if ((sect->flags & SECTION_TYPE) == S_LAZY_SYMBOL_POINTERS) {
+                        la_sz += (unsigned int)sect->size;
+                    }
+                    if ((sect->flags & SECTION_TYPE) == S_NON_LAZY_SYMBOL_POINTERS) {
+                        nl_sz += (unsigned int)sect->size;
+                    }
+                }
+            }
+        }
+        cur += lc->cmdsize;
+    }
+
+    crn_simlog(LOGLVL_INFO, __FILE__, __LINE__, __func__,
+               "macho main fixups: chained=%d la=%u nl=%u fishhook=%s\n",
+               chained, la_sz, nl_sz,
+               (!chained && (la_sz || nl_sz)) ? "yes" : "no");
+}
+#endif
+
 static int isInit = 0;
 void initHook()
 {
     isInit = doInitHook();
+#if defined(LIBGO_SYS_Macos)
+    crn_check_macho_fixups();
+#endif
     (void)isInit;
 }
 
