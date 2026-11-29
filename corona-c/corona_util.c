@@ -226,8 +226,9 @@ crn_simlog(int level, const char *filename, int line, const char* funcname, cons
     struct timeval ltv = {0};
     gettimeofday(&ltv, 0);
     crn_loglock();
-    int len = snprintf(obuf, sizeof(obuf)-1, "%ld.%ld %s:%d %s: ",
-                       ltv.tv_sec, ltv.tv_usec, fbname, line, funcname);
+    int len = snprintf(obuf, sizeof(obuf)-1,
+                       "\x1b[90m%ld.%ld\x1b[0m ",
+                       ltv.tv_sec, ltv.tv_usec);
 
     va_list args;
     va_start(args, fmt);
@@ -239,6 +240,13 @@ crn_simlog(int level, const char *filename, int line, const char* funcname, cons
         len = (int)sizeof(obuf) - 1;
     }
     va_end(args);
+    if (len > 0 && obuf[len - 1] == '\n') len--;
+    if (len < (int)sizeof(obuf) - 1) {
+        int n3 = snprintf(obuf + len, sizeof(obuf) - len - 1,
+                          " %s \x1b[90m[%s:%d]\x1b[0m\n", funcname, fbname, line);
+        if (n3 >= 0 && n3 < (int)sizeof(obuf) - len - 1) len += n3;
+        else len = (int)sizeof(obuf) - 2;
+    }
     obuf[len] = '\0';
     // fprintf(stderr, "%s", buf);
     // fflush(stderr);
@@ -254,9 +262,9 @@ void crn_simlog2(int level, const char *filename, int line, const char* funcname
     struct timeval ltv = {0};
     gettimeofday(&ltv, 0);
     // loglock();
-    // fprintf(stderr, "%ld.%ld %s:%d %s: ", ltv.tv_sec, ltv.tv_usec, fbname, line, funcname);
-    int len = snprintf(obuf, sizeof(obuf)-1, "%ld.%ld %s:%d %s: ",
-                       ltv.tv_sec, ltv.tv_usec, fbname, line, funcname);
+    int len = snprintf(obuf, sizeof(obuf)-1,
+                       "\x1b[90m%ld.%ld\x1b[0m ",
+                       ltv.tv_sec, ltv.tv_usec);
     if (len < 0) { len = 0; }
     if (len > (int)sizeof(obuf) - 1) { len = (int)sizeof(obuf) - 1; }
 
@@ -271,6 +279,13 @@ void crn_simlog2(int level, const char *filename, int line, const char* funcname
         len = (int)sizeof(obuf);
     }
     va_end(args);
+    if (len > 0 && obuf[len - 1] == '\n') len--;
+    if (len < (int)sizeof(obuf) - 1) {
+        int n3 = snprintf(obuf + len, sizeof(obuf) - len - 1,
+                          " %s \x1b[90m[%s:%d]\x1b[0m\n", funcname, fbname, line);
+        if (n3 >= 0 && n3 < (int)sizeof(obuf) - len - 1) len += n3;
+        else len = (int)sizeof(obuf) - 2;
+    }
     if (len > (int)sizeof(obuf)) { len = (int)sizeof(obuf); }
     write(STDERR_FILENO, obuf, len);
     // fflush(stderr);

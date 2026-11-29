@@ -150,14 +150,21 @@ static void log_time_ymdhms(char* buf, size_t sz) {
     snprintf(buf, sz, "%04d-%02d-%02d %02d:%02d:%02d", y, mon, d, hh, mm, ss);
 }
 
+static int log_append_loc(char* b, size_t sz, int pos,
+                          const char* fm, int ln, int color) {
+    int n = color ? snprintf(b + pos, sz - pos, " \x1b[90m[%s:%d]\x1b[0m", fm, ln)
+                  : snprintf(b + pos, sz - pos, " [%s:%d]", fm, ln);
+    if (n < 0) return pos;
+    if (pos + n > (int)sz - 1) return (int)sz - 1;
+    return pos + n;
+}
+
 void log_log(int level, const char *file, int line, const char *fmt, ...) {
   if (level < L.level) {
     return;
   }
 
   const char* filemid = log_log_file_trim(file, 1);
-  int fmtlen = strlen(fmt);
-  int fmt_has_newline = (fmtlen > 0) && (fmt[fmtlen - 1] == '\n');
 
   /* Acquire lock */
   // lock();   /* never hold the log mutex across write()/stdio: GC STW may suspend this thread */
@@ -172,11 +179,11 @@ void log_log(int level, const char *file, int line, const char *fmt, ...) {
     int bpos;
 #ifdef LOG_USE_COLOR
     bpos = snprintf(tbuf, sizeof(tbuf),
-      "%s %s%-5s\x1b[0m \x1b[90m%s:%d:\x1b[0m ",
-      buf, level_colors[level], level_names[level], filemid, line);
+      "\x1b[90m%s\x1b[0m %s%-5s\x1b[0m ",
+      buf, level_colors[level], level_names[level]);
 #else
-    bpos = snprintf(tbuf, sizeof(tbuf), "%s %-5s %s:%d: ",
-      buf, level_names[level], filemid, line);
+    bpos = snprintf(tbuf, sizeof(tbuf), "%s %-5s ",
+      buf, level_names[level]);
 #endif
     if (bpos < 0) bpos = 0;
     if (bpos > (int)sizeof(tbuf) - 1) bpos = (int)sizeof(tbuf) - 1;
@@ -191,7 +198,9 @@ void log_log(int level, const char *file, int line, const char *fmt, ...) {
     } else {
       bpos += n;
     }
-    if (!fmt_has_newline && bpos < (int)sizeof(tbuf) - 1) {
+    if (bpos > 0 && tbuf[bpos - 1] == '\n') bpos--;
+    bpos = log_append_loc(tbuf, sizeof(tbuf), bpos, filemid, line, 1);
+    if (bpos < (int)sizeof(tbuf) - 1) {
       tbuf[bpos++] = '\n';
     }
     tbuf[bpos] = '\0';
@@ -204,8 +213,8 @@ void log_log(int level, const char *file, int line, const char *fmt, ...) {
     char buf[32];
     log_time_ymdhms(buf, sizeof(buf));
 
-    int fpos = snprintf(fbuf, sizeof(fbuf), "%s %-5s %s:%d: ",
-      buf, level_names[level], filemid, line);
+    int fpos = snprintf(fbuf, sizeof(fbuf), "%s %-5s ",
+      buf, level_names[level]);
     if (fpos < 0) fpos = 0;
     if (fpos > (int)sizeof(fbuf) - 1) fpos = (int)sizeof(fbuf) - 1;
 
@@ -219,7 +228,9 @@ void log_log(int level, const char *file, int line, const char *fmt, ...) {
     } else {
       fpos += n;
     }
-    if (!fmt_has_newline && fpos < (int)sizeof(fbuf) - 1) {
+    if (fpos > 0 && fbuf[fpos - 1] == '\n') fpos--;
+    fpos = log_append_loc(fbuf, sizeof(fbuf), fpos, filemid, line, 0);
+    if (fpos < (int)sizeof(fbuf) - 1) {
       fbuf[fpos++] = '\n';
     }
     fbuf[fpos] = '\0';
