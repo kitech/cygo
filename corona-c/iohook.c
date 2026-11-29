@@ -9,6 +9,7 @@
 #if defined(LIBGO_SYS_Macos)
 # include <mach-o/dyld.h>
 # include <mach-o/loader.h>
+# include "fishhook.h"
 #endif
 #include <fcntl.h>
 #include <sys/select.h>
@@ -1763,12 +1764,37 @@ static void crn_check_macho_fixups(void)
 }
 #endif
 
+#if defined(LIBGO_SYS_Macos)
+static void crn_rebind_libc_symbols(void)
+{
+    static int done = 0;
+    if (done) return;
+    done = 1;
+
+    void *header = (void *)_dyld_get_image_header(0);
+    if (!header) return;
+
+    struct rebinding rbs[4] = {
+        { "sleep", (void *)sleep, (void **)&sleep_f },
+        { "usleep", (void *)usleep, (void **)&usleep_f },
+        { "nanosleep", (void *)nanosleep, (void **)&nanosleep_f },
+        { "poll", (void *)poll, (void **)&poll_f },
+    };
+
+    int rv = rebind_symbols_image(header, _dyld_get_image_vmaddr_slide(0),
+                                  rbs, 4);
+    crn_simlog(LOGLVL_INFO, __FILE__, __LINE__, __func__,
+               "fishhook rebind main rv=%d\n", rv);
+}
+#endif
+
 static int isInit = 0;
 void initHook()
 {
     isInit = doInitHook();
 #if defined(LIBGO_SYS_Macos)
     crn_check_macho_fixups();
+    crn_rebind_libc_symbols();
 #endif
     (void)isInit;
 }
