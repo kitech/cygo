@@ -587,7 +587,6 @@ void crn_fiber_run_first(fiber* gr) {
     // uc_link 已在 corowp_create 里统一设置（指向本线程 main coro），不再
     // 在每个切换点重复赋值；entry 返回路径由 corowp_ucontext_corofwd 兜底 abort。
     lverb("coctx before swapto workco fid %d mcid %d\n", gr->id, gr->mcid);
-    crn_call_with_alloc_lock(crn_gc_setbottom1, gr);
     // 对-DCORO_UCONTEXT/-DCORO_ASM等来说，这句是真正开始执行
     corowp_transfer(gr->coctx0, &gr->coctx);
     // corowp_transfer(&gr->coctx, gr->coctx0); // 这句要写在函数fnproc退出之前？
@@ -603,7 +602,6 @@ void crn_fiber_resume(fiber* gr) {
     crn_fiber_setstate(gr,executing);
 
     if (gr->myfrm != nilptr) crn_set_frame(gr->myfrm); // 恢复fiber的frame
-    crn_call_with_alloc_lock(crn_gc_setbottom1, gr);
     // 对-DCORO_UCONTEXT/-DCORO_ASM等来说，这句是真正开始执行
     lverb("coctx before swapto workco fid %d mcid %d\n", gr->id, gr->mcid);
     corowp_transfer(gr->coctx0, &gr->coctx);
@@ -1238,12 +1236,13 @@ int crn_sched_run_one(machine* mc, fiber* rungr) {
     rungr->mcid = mc->id;
     rungr->savefrm = mc->savefrm;
     crn_fiber_run(rungr);
-    // 切回 pthread 栈后才恢复线程栈底；在 fiber 栈上设置会形成
-    // [fiber_sp, pthread_top) 巨大正向区间，导致 GC_mark_from 崩溃。
-    crn_call_with_alloc_lock(crn_gc_setbottom0, rungr);
-    crn_check_mchs(gnr__->mchs); // 栈底已恢复，此处 GC 分配不会丢 pthread 栈根
+    // 栈底不再在切换路径恢复；GC_push_other_roots 在扫描前按 mc->curgr
+    // 设置当前 fiber 栈顶（无 fiber 时恢复 pthread 栈底），stop-world
+    // 保证扫描窗口内没有 fiber 切换。
+    // 所以下面必须先把 curgr 清掉，再调用可能触发 GC 分配的函数。
     gcurgrid__ = 0;
     mc->curgr = nilptr;
+    crn_check_mchs(gnr__->mchs); // 栈底由扫描回调处理，此处 GC 分配不会丢根
 
     int pkreason = rungr->pkreason;
     int curst = crn_fiber_getstate(rungr);
@@ -1596,8 +1595,22 @@ static gcfunc_hooks crngc_funcs;
 // dont alloc memory on heap in this function, or maybe hang for malloc related deadlock
 static
 void crn_gc_push_other_roots1(void) {
-    if (crngc_funcs.push_other_roots != 0) { crngc_funcs.push_other_roots(); }
     corona* nr = crn_get();
+    // stop-world 下所有线程已暂停；默认 GC_push_all_stacks 用 stack_end
+    // 与当前 SP 组成 [lo,hi) 扫描区间。切换路径不再 setbottom，必须在扫描
+    // 之前把每条线程当前 running fiber（无 fiber 时 pthread 栈）的栈顶写进 GC。
+    if (nr != nilptr && nr->inited != false) {
+        for (int i = 1; i <= 5; i++ ) {
+            machine* mc = crn_machine_get_nolk(i); // nolk is safe for this func called from gclock section
+            if (mc == 0 || mc->gchandle == 0) continue;
+            if (mc->curgr != 0) {
+                GC_set_stackbottom(mc->gchandle, &mc->curgr->mystksb);
+            } else if (mc->stksb.mem_base != 0) {
+                GC_set_stackbottom(mc->gchandle, &mc->stksb);
+            }
+        }
+    }
+    if (crngc_funcs.push_other_roots != 0) { crngc_funcs.push_other_roots(); }
     if (nr == nilptr) return;
     if (nr != nilptr && nr->inited == false) return;
     // if (gcurmcid__ != 0) return;
@@ -1616,6 +1629,7 @@ void crn_gc_push_other_roots1(void) {
         TableEntry *entry = nilptr;
         while (hashtable_iter_next(&htiter, &entry) != CC_ITER_END) {
             fiber* gr = entry->value;
+            if (gr == mc->curgr) continue; // running fiber 已由 setbottom + 默认栈扫描覆盖
             // GC thread reads a fiber-side written field: use atomic read
             // to avoid the (benign) data race UB; read once and reuse
             int grstate = atomic_getint((int*)&gr->state);
@@ -2008,12 +2022,11 @@ void crn_init_intern() {
     #ifdef __APPLE__
     #elif __ANDROID__ || __BIONIC__
     #else
-    // Paired with crn_call_with_alloc_lock() in coronagc.c: enabling
-    // GC_call_with_gc_active there requires disabling this corrector here,
-    // else stack-end/SP ranges diverge and GC_mark_from segfaults.
-    GC_set_sp_corrector(crn_sp_corrector);
-    assert(GC_get_sp_corrector()!=0);
-    // 主线程也可能跑 fiber：同样在正常上下文预先缓存栈边界
+    // GC_set_sp_corrector(crn_sp_corrector);
+    // assert(GC_get_sp_corrector()!=0);
+    // C-min: stack bottom 指向 fiber 栈后，sp_corrector 会把 fiber SP 钳回
+    // pthread 栈区间，制造非法 [lo,hi) 并让 GC_mark_from 崩溃；保持默认关闭。
+    // 栈边界缓存仍预热，保留给其他依赖该缓存的路径。
     crn_sp_cache_self();
     #endif
     crn_gc_set_nprocs(1); // GC_NPROCS=1
