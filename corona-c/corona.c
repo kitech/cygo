@@ -541,6 +541,19 @@ static int crn_switching_cb(uintptr_t key, void *val, void *arg) {
     return 0;
 }
 
+// 等价 Crystal RWLock 的 read_lock：writer(stopworld) 优先。
+// 置 switching 前确认无 writer，置位后复查关闭采样竞态。
+static void crn_switch_begin(machine* mc) {
+    for (;;) {
+        while (atomic_getint(&crn_gc_states.stopworld) != 0) {
+            crn_sleepms_nohook(2); // ~2ms
+        }
+        atomic_setint(&mc->switching, 1);
+        if (atomic_getint(&crn_gc_states.stopworld) == 0) break;
+        atomic_setint(&mc->switching, 0);
+    }
+}
+
 // Allocation-free equivalent of crn_check_mchs() for the fiber yield path.
 // Safe while the current thread may hold the GC lock: it only walks the hash
 // table and compares integer ids.  If the map is busy, skip this pass.
@@ -574,7 +587,7 @@ void crn_fiber_forward(void* arg) {
     // 由 crn_sched_run_one 切回 pthread 栈后恢复。
 
     // 这个跳回ctx应该是不对的，有可能要跳到其他的gr而不是默认gr？
-    atomic_setint(&mc->switching, 1);
+    crn_switch_begin(mc);
     corowp_transfer(&gr->coctx, gr->coctx0); // 这句要写在函数fnproc退出之前？
 }
 
@@ -729,7 +742,7 @@ void crn_fiber_suspend(fiber* gr) {
     // 由 crn_sched_run_one 切回 pthread 栈后恢复。
     machine* mc = crn_machine_get(gr->mcid);
     assert(mc != nilptr);
-    atomic_setint(&mc->switching, 1);
+    crn_switch_begin(mc);
     corowp_transfer(&gr->coctx, gr->coctx0);
     lverb("coctx returned to workco fid %d mcid %d\n", gr->id, gr->mcid);
     atomic_setint(&mc->switching, 0);
@@ -1253,7 +1266,7 @@ int crn_sched_run_one(machine* mc, fiber* rungr) {
     rungr->gchandle = mc->gchandle;
     rungr->mcid = mc->id;
     rungr->savefrm = mc->savefrm;
-    atomic_setint(&mc->switching, 1);
+    crn_switch_begin(mc);
     crn_fiber_run(rungr);
     atomic_setint(&mc->switching, 0);
     // 栈底不再在切换路径恢复；GC_push_other_roots 在扫描前按 mc->curgr
