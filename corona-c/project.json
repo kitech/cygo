@@ -1,0 +1,18 @@
+{
+  "langrev": "1",
+  "warnings": [ "no-unused" ],
+  "dependencies": [ ],
+  "authors": [ "corona-c contributors" ],
+  "version": "0.1.0",
+  "sources": [ "c3src/**" ],
+  "build-dir": "build",
+  "output": "build",
+  "targets": {
+    "crn_c3_demo": {
+      "type": "static-lib",
+      "no-entry": true
+    }
+  },
+  "cpu": "generic",
+  "opt": "O0"
+}

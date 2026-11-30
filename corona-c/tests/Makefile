@@ -6,7 +6,7 @@ ROOT=../..
 SRCDIR=..
 CFLAGS=-g -O0 -std=c11 -D_GNU_SOURCE -D_XOPEN_SOURCE=600 -DNRDEBUG -DCORO_STACKALLOC -DCORO_UCONTEXT \
   -DHAVE_UCONTEXT_H -DHAVE_SETJMP_H -DHAVE_SIGALTSTACK -DGC_THREADS -DLOG_USE_COLOR \
-  -I$(SRCDIR) -I$(SRCDIR)/zigsrc -I$(ROOT) -I$(ROOT)/src -I. -I/opt/local/include \
+  -I$(SRCDIR) -I$(SRCDIR)/zigsrc -I$(SRCDIR)/c3src -I$(ROOT) -I$(ROOT)/src -I. -I/opt/local/include \
   -I$(ROOT)/3rdparty/cltc/src -I$(ROOT)/3rdparty/cltc/src/include -I$(ROOT)/3rdparty
 ifeq ($(shell uname -s),Darwin)
 CFLAGS += -D_DARWIN_C_SOURCE
@@ -31,14 +31,19 @@ endif
 $(ZIGOBJ): $(SRCDIR)/zigsrc/corona_zig.zig
 	zig build-obj -fPIC -O Debug -lc $(ZIG_EXTRA) -femit-bin=$@ $<
 
+# C3 C-ABI demo/array library (same flags as cxrt.cmake)
+C3LIB = crn_c3_demo.a
+$(C3LIB): $(SRCDIR)/c3src/corona_c3.c3
+	c3c static-lib --reloc=pic -o crn_c3_demo $<
+
 CLTCDIR=$(ROOT)/3rdparty/cltc/src
 CLTCOBJS = array.o hashtable.o treetable.o queue.o deque.o pqueue.o common.o hashset.o
 
 TESTS = t01_spawn t02_pingpong t03_buffered t04_close t05_select t06_timer \
   t07_mutex t08_net t09_stress t10_hammer t11_gcstack t12_sched t13_handshake t14_stats \
-  t15_zigdemo t16_zarray t17_nanosleep t18_intr
+  t15_zigdemo t16_zarray t17_nanosleep t18_intr t19_c3
 
-all: $(LIBOBJS) $(CLTCOBJS) creflect.o $(ZIGOBJ) $(TESTS)
+all: $(LIBOBJS) $(CLTCOBJS) creflect.o $(ZIGOBJ) $(C3LIB) $(TESTS)
 
 $(LIBOBJS): $(wildcard $(SRCDIR)/*.h) t00_common.h
 
@@ -48,8 +53,8 @@ $(LIBOBJS): $(wildcard $(SRCDIR)/*.h) t00_common.h
 $(CLTCOBJS): %.o: $(CLTCDIR)/%.c
 	$(CC) $(CFLAGS) -o $@ -c $<
 
-$(TESTS): %: %.c $(LIBOBJS) $(CLTCOBJS) creflect.o $(ZIGOBJ) t00_common.h
-	$(CC) $(CFLAGS) -o $@ $< $(LIBOBJS) $(CLTCOBJS) creflect.o $(ZIGOBJ) $(LDFLAGS)
+$(TESTS): %: %.c $(LIBOBJS) $(CLTCOBJS) creflect.o $(ZIGOBJ) $(C3LIB) t00_common.h
+	$(CC) $(CFLAGS) -o $@ $< $(LIBOBJS) $(CLTCOBJS) creflect.o $(ZIGOBJ) $(C3LIB) $(LDFLAGS)
 
 clean:
-	rm -f $(LIBOBJS) $(CLTCOBJS) $(ZIGOBJ) $(TESTS)
+	rm -f $(LIBOBJS) $(CLTCOBJS) $(ZIGOBJ) $(C3LIB) $(TESTS)

@@ -140,6 +140,32 @@ else()
   message(WARNING "zig not found: zigsrc demos are omitted from libcrn")
 endif()
 
+# ---- C3 sources with C ABI (compiled into libcrn) ----
+#   corona-c/c3src/corona_c3.c3 exports crn_c3_* and c3array_* (see the
+#   headers in c3src). Its symbols use different prefixes from Zig/cltc, so
+#   all three implementations can be linked together. Built as a PIC static
+#   library; if c3c is unavailable, the C-only build still works (warning only).
+find_program(C3_EXECUTABLE c3c)
+set(C3_DEMO_SRC ${mydir}/corona-c/c3src/corona_c3.c3)
+set(C3_DEMO_LIBNAME crn_c3_demo)
+set(C3_DEMO_LIB ${CMAKE_CURRENT_BINARY_DIR}/${C3_DEMO_LIBNAME}.a)
+set(C3_LIBS "")
+
+if(C3_EXECUTABLE)
+  add_custom_command(
+    OUTPUT  ${C3_DEMO_LIB}
+    COMMAND ${C3_EXECUTABLE} static-lib --reloc=pic
+            -o ${CMAKE_CURRENT_BINARY_DIR}/${C3_DEMO_LIBNAME}
+            ${C3_DEMO_SRC}
+    DEPENDS ${C3_DEMO_SRC}
+    COMMENT "c3c static-lib corona-c/c3src/corona_c3.c3"
+    VERBATIM)
+  add_custom_target(crn_c3_demo_target DEPENDS ${C3_DEMO_LIB})
+  set(C3_LIBS ${C3_DEMO_LIB})
+else()
+  message(WARNING "c3c not found: c3src demos are omitted from libcrn")
+endif()
+
 # this is the "object library" target: compiles the sources only once
 add_library(crn_objlib OBJECT  ${corona_c_srcs}
 		${cltc_c_srcs}
@@ -151,6 +177,12 @@ set_property(TARGET crn_objlib PROPERTY POSITION_INDEPENDENT_CODE 1)
 
 add_library(crn_st STATIC $<TARGET_OBJECTS:crn_objlib> ${ZIG_OBJS})
 add_library(crn_sh SHARED $<TARGET_OBJECTS:crn_objlib> ${ZIG_OBJS})
+if(C3_EXECUTABLE)
+  add_dependencies(crn_st crn_c3_demo_target)
+  add_dependencies(crn_sh crn_c3_demo_target)
+endif()
+target_link_libraries(crn_st ${C3_LIBS})
+target_link_libraries(crn_sh ${C3_LIBS})
 set_target_properties(crn_st PROPERTIES OUTPUT_NAME crn)
 set_target_properties(crn_sh PROPERTIES OUTPUT_NAME crn)
 target_link_libraries(crn_sh cxrt)
