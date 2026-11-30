@@ -326,7 +326,7 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     assert(rv == 0);
     // ucontext 栈从 sptr+stksz 向下生长；libgc stack_end 是栈顶高地址(+1)
     gr->mystksb.mem_base = (void*)((uintptr_t)gr->stack.sptr + stksz);
-    GC_add_roots(stkptr, stkptr+stksz);
+    // GC_add_roots(stkptr, stkptr+stksz);
 
     crn_fiber_fault_setup(gr);
     // *(char*)(stkptr+123) = 99; // trigger PROT_READ SIGSEGV
@@ -369,7 +369,7 @@ void crn_fiber_destroy(fiber* gr) {
     netpoller_cancelfiber(gr);
     int mcid = gr->mcid;
     size_t ssze = gr->stack.ssze; // save temp value
-    GC_remove_roots(gr->stkptr, gr->stkptr+ssze);
+    // GC_remove_roots(gr->stkptr, gr->stkptr+ssze);
 
     crn_fiber_setstate(gr,nostack);
     Array* specs = nilptr;
@@ -1117,14 +1117,15 @@ static void* crn_procer1(void*arg) {
 	     * TODO(scheduler) 这里只在 mct->parking 时才派发：
 	     *   - 若 3/4/5 号机同时繁忙（s22/s12/s10 各占一个），会一直
 	     *     "no enough mc" 并把 gr 放回 1 号机 mc->grs；
-	     *   - 但 crn_post_sized() 在入队前已经为 fiber mmap 了 2MB 栈并
-	     *     GC_add_roots，所以待派发 fiber 会无界累积，RSS 与 GC 根同步上涨。
+	     *   - 但 crn_post_sized() 在入队前已经为 fiber mmap 了 2MB 栈，
+	     *     所以待派发 fiber 会无界累积，RSS 上涨（栈根现由
+	     *     crn_gc_push_other_roots1 按需 eager push，不再随注册量上涨）。
 	     * 建议（本次不改逻辑语义）：
 	     *   a) 没有 parking 机器时，按 runq 最短选一个非 parking 机器，
 	     *      crn_machine_gradd + crn_machine_grtorunq + crn_machine_signal；
 	     *      parking 只作为“可立即唤醒”的提示，不作为派发前提；
 	     *   b) 或让 1 号机自己运行这些 fiber；
-	     *   c) 栈分配/GC_add_roots 推迟到 fiber 第一次真正 run 时。
+	     *   c) 栈分配推迟到 fiber 第一次真正 run 时。
 	     */
             if (mct == nilptr) {
                 static time_t s_last_nomc_s = 0;
@@ -1605,7 +1606,7 @@ void crn_gc_push_other_roots1(void) {
     int grcnt = 0;
     int executing_cnt = 0;
     extern HashTable* crnmap_getraw(crnmap* table);
-    for (int i = 3; i <= 5; i++ ) {
+    for (int i = 1; i <= 5; i++ ) {
         machine* mc = crn_machine_get_nolk(i); // nolk is safe for this func called from gclock section
         // linfo2("%d %p\n", i, mc);
         if (mc == 0 || mc->grs == 0) continue;
@@ -1630,12 +1631,8 @@ void crn_gc_push_other_roots1(void) {
             // linfo2("stkinfo top=%p btm=%p szo=%ld szr=%ld\n", stktop, stkbtm, gr->stack.ssze, stksz);
             // GC_remove_roots(gr->stack.sptr, gr->stack.sptr + 1);
             // GC_add_roots(gr->stack.sptr, ((void*)((uintptr_t)gr->stack.sptr) + 130000));
-            if (grstate != executing) {
-                GC_push_all_eager(stktop, stkbtm);
-            }else
-            if (grstate == executing) {
-                // GC_remove_roots(stktop, (void*)((uintptr_t)stkbtm + 1)); // assert crash
-            }
+            GC_push_all_eager(stktop, stkbtm);
+            // GC_push_all_eager(stktop, stkbtm); // enable after setbottom works
         }
     }
     // linfo2("tid=%d mchs=%d grs=%d runcnt=%d\n", gettid(), 3, grcnt, executing_cnt);
