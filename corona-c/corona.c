@@ -1580,12 +1580,22 @@ hashtable_cmp_int(const void *key1, const void *key2) {
 }
 
 corona* crn_get() { return gnr__;}
+// save originals
+typedef struct gcfunc_hooks {
+	GC_push_other_roots_proc push_other_roots;
+	void* start_proc;
+	void* stop_proc;
+	void* push_all_eager;
+} gcfunc_hooks;
+//extern gcfunc_hooks crn_gc_funcs;
+static gcfunc_hooks crngc_funcs;
 
 // FIXME 导致过早回收？？？
 // this callback function run on stoped world
 // dont alloc memory on heap in this function, or maybe hang for malloc related deadlock
 static
-void crn_gc_push_other_roots1() {
+void crn_gc_push_other_roots1(void) {
+    if (crngc_funcs.push_other_roots != 0) { crngc_funcs.push_other_roots(); }
     corona* nr = crn_get();
     if (nr == nilptr) return;
     if (nr != nilptr && nr->inited == false) return;
@@ -1594,10 +1604,12 @@ void crn_gc_push_other_roots1() {
     // linfo2("tid=%d mcid=%d\n", gettid(), gcurmcid__);
     int grcnt = 0;
     int executing_cnt = 0;
+    extern HashTable* crnmap_getraw(crnmap* table);
     for (int i = 3; i <= 5; i++ ) {
-        machine* mc = crn_machine_get(i);
+        machine* mc = crn_machine_get_nolk(i); // nolk is safe for this func called from gclock section
         // linfo2("%d %p\n", i, mc);
-        HashTable* htobj = (HashTable*)mc->grs;
+        if (mc == 0 || mc->grs == 0) continue;
+        HashTable* htobj = crnmap_getraw(mc->grs);
         HashTableIter htiter;
         hashtable_iter_init(&htiter, htobj);
         TableEntry *entry = nilptr;
@@ -1616,7 +1628,7 @@ void crn_gc_push_other_roots1() {
             //       i, j, gr->id, (int)gr->state, grstate2str(gr->state),
             //       gr->pkreason, yield_type_name(gr->pkreason), gr);
             // linfo2("stkinfo top=%p btm=%p szo=%ld szr=%ld\n", stktop, stkbtm, gr->stack.ssze, stksz);
-            GC_remove_roots(gr->stack.sptr, gr->stack.sptr + 1);
+            // GC_remove_roots(gr->stack.sptr, gr->stack.sptr + 1);
             // GC_add_roots(gr->stack.sptr, ((void*)((uintptr_t)gr->stack.sptr) + 130000));
             if (grstate != executing) {
                 GC_push_all_eager(stktop, stkbtm);
@@ -1999,6 +2011,9 @@ void crn_init_intern() {
     #ifdef __APPLE__
     #elif __ANDROID__ || __BIONIC__
     #else
+    // Paired with crn_call_with_alloc_lock() in coronagc.c: enabling
+    // GC_call_with_gc_active there requires disabling this corrector here,
+    // else stack-end/SP ranges diverge and GC_mark_from segfaults.
     GC_set_sp_corrector(crn_sp_corrector);
     assert(GC_get_sp_corrector()!=0);
     // 主线程也可能跑 fiber：同样在正常上下文预先缓存栈边界
@@ -2025,6 +2040,9 @@ void crn_init_intern() {
     // GC_use_threads_discovery(); // depcreated
     if (!GC_is_init_called()) { GC_INIT(); }
     assert(GC_is_init_called()>0);
+    // Keep BDWGC's default callback (pthread stacks) when replacing it.
+    crngc_funcs.push_other_roots = GC_get_push_other_roots();
+    GC_set_push_other_roots(crn_gc_push_other_roots1);
     // linfo("main thread registered: %d\n", GC_thread_is_registered()); // yes
     // linfo("gcfreq=%d\n", GC_get_full_freq()); // 19
     // GC_set_full_freq(5);

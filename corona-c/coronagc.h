@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 #include <gc.h>
+#include <gc/gc_mark.h>
 
 // gc's states not belongs to struct corona
 typedef struct gcstates {
@@ -22,7 +23,7 @@ typedef struct gcstates {
 extern gcstates crn_gc_states;
 
 extern void GC_push_all_eager(void*, void*);
-extern void GC_set_push_other_roots(void*);
+//extern void GC_set_push_other_roots(void*);
 
 const char* crn_gc_event_name(GC_EventType evty);
 void crn_gc_set_nprocs(int n);
