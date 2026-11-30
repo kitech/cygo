@@ -66,6 +66,7 @@ typedef struct machine {
     pmutex_t pkmu; // pack lock
     pcond_t pkcd;
     int parking;
+    int switching;
     int wantgclock; // deprecated, should global value, not machine scope
     yieldinfo yinfo;
     struct GC_stack_base stksb;
@@ -531,6 +532,15 @@ static int crn_check_mchs_cb(uintptr_t key, void *val, void *arg) {
     return 0; /* continue */
 }
 
+typedef struct { int switching; } crn_switchcheck;
+
+static int crn_switching_cb(uintptr_t key, void *val, void *arg) {
+    crn_switchcheck *st = (crn_switchcheck *)arg;
+    machine *mc = (machine *)val;
+    if (mc != nilptr && atomic_getint(&mc->switching) != 0) st->switching = 1;
+    return 0;
+}
+
 // Allocation-free equivalent of crn_check_mchs() for the fiber yield path.
 // Safe while the current thread may hold the GC lock: it only walks the hash
 // table and compares integer ids.  If the map is busy, skip this pass.
@@ -547,6 +557,9 @@ static bool crn_check_mchs_noalloc(crnmap *ht) {
 
 void crn_fiber_forward(void* arg) {
     fiber* gr = (fiber*)arg;
+    machine* mc = crn_machine_get(gr->mcid);
+    assert(mc != nilptr);
+    atomic_setint(&mc->switching, 0);
     // crn_call_with_alloc_lock(crn_gc_setbottom1, gr);
     assert(gr->id>0);
     assert(gr->fnproc!=0);
@@ -561,6 +574,7 @@ void crn_fiber_forward(void* arg) {
     // 由 crn_sched_run_one 切回 pthread 栈后恢复。
 
     // 这个跳回ctx应该是不对的，有可能要跳到其他的gr而不是默认gr？
+    atomic_setint(&mc->switching, 1);
     corowp_transfer(&gr->coctx, gr->coctx0); // 这句要写在函数fnproc退出之前？
 }
 
@@ -713,8 +727,12 @@ void crn_fiber_suspend(fiber* gr) {
     // 不能在此恢复 pthread 栈底：SP 仍在 fiber 栈上，
     // stack_end=pthread_top 会形成 [fiber_sp, pthread_top) 巨大正向区间。
     // 由 crn_sched_run_one 切回 pthread 栈后恢复。
+    machine* mc = crn_machine_get(gr->mcid);
+    assert(mc != nilptr);
+    atomic_setint(&mc->switching, 1);
     corowp_transfer(&gr->coctx, gr->coctx0);
     lverb("coctx returned to workco fid %d mcid %d\n", gr->id, gr->mcid);
+    atomic_setint(&mc->switching, 0);
 }
 
 static int crn_machine_fault_handler(void* fault_address, void* user_arg) {
@@ -1235,7 +1253,9 @@ int crn_sched_run_one(machine* mc, fiber* rungr) {
     rungr->gchandle = mc->gchandle;
     rungr->mcid = mc->id;
     rungr->savefrm = mc->savefrm;
+    atomic_setint(&mc->switching, 1);
     crn_fiber_run(rungr);
+    atomic_setint(&mc->switching, 0);
     // 栈底不再在切换路径恢复；GC_push_other_roots 在扫描前按 mc->curgr
     // 设置当前 fiber 栈顶（无 fiber 时恢复 pthread 栈底），stop-world
     // 保证扫描窗口内没有 fiber 切换。
@@ -1834,6 +1854,11 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
     break;
     case GC_EVENT_PRE_STOP_WORLD: /* STOPWORLD_BEGIN */
     bv = atomic_casint(&crn_gc_states.stopworld, 0, 1); assert(bv);
+    for (int i = 0; i < 500; i++) {
+        crn_switchcheck st = {0};
+        if (!crnmap_foreach(gnr__->mchs, crn_switching_cb, &st) || st.switching == 0) break;
+        crn_sleepms_nohook(2); // ~2ms
+    }
     break;
     case GC_EVENT_POST_STOP_WORLD: /* STOPWORLD_END */
     bv = atomic_casint(&crn_gc_states.stopworld2, 0, 1); assert(bv);
