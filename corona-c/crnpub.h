@@ -16,6 +16,7 @@ typedef struct crn_inner_stats {
     int fiber_dtorcnt;
     int maxstksz;
     int hooked_fncnt;
+    int sigpipe_errcnt;
 } crn_inner_stats;
 
 typedef struct crn_fiber_info {

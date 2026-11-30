@@ -1972,7 +1972,13 @@ void crn_dump_fibers() {
 }
 
 static void crn_ignore_signal(int signo) {
-    linfo2("catched signal and ignored %d\n", signo);
+    /* 这里只忽略信号并计数，不打日志：日志路径最终会 write(2)，
+     * 若 stderr 是坏管道，write() 返回 EPIPE 会再次投递 SIGPIPE，
+     * handler 再打日志就形成自激忙循环；此外日志里的 snprintf/stdio
+     * 和锁都不是 async-signal-safe。 */
+    if (gnr__ != nilptr) { gnr__->instats.sigpipe_errcnt++; }
+    // linfo2("catched signal and ignored %d\n", signo);
+    (void)signo;
 }
 
 #include "gcsp_corrector.c"
@@ -2093,6 +2099,7 @@ void crn_get_stats(crn_inner_stats* st) {
     corona* nr = gnr__;
     st->version = -3; // -4, -5
     st->hooked_fncnt = crn_hooked_fncnt();
+    st->sigpipe_errcnt = nr->instats.sigpipe_errcnt;
     st->mch_totcnt = 3;
     st->fiber_dtorcnt = atomic_getint(&nr->instats.fiber_dtorcnt);
     machine* mc = nilptr;
