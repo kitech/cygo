@@ -14,7 +14,10 @@ crn_hcdata* crn_hcdata_new(fiber* gr) {
 }
 void crn_hcdata_free(crn_hcdata* d) {
     d->rvelem = nilptr;
-    crn_gc_free(d);
+    // 该 hcdt 可能已被并发 waker/close 从 recvq/sendq 摘走，resume 路径
+    // 仍会读 grid/mcid；此处 GC_FREE 会绕过 libgc 的引用判断立即回收，
+    // 造成 use-after-free。交给 GC 在真正不可达时回收。
+    // crn_gc_free(d);
 }
 void crn_hcdata_woke_set(crn_hcdata*d, fiber* wkgr, crn_hchan* hc, int wkcase, void* elem) {
     d->wokeby = wkgr;

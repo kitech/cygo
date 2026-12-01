@@ -382,7 +382,7 @@ void crn_fiber_destroy(fiber* gr) {
             void* v = nilptr;
             int rv = array_get_at(specs, i, &v);
             assert(rv == CC_OK);
-            if (v != nilptr) crn_gc_free(v);
+            if (v != nilptr && GC_is_heap_ptr(v) && GC_base(v) == v) crn_gc_free(v);
         }
         array_destroy(specs);
     }
@@ -974,7 +974,7 @@ void crn_fiber_setspec(void* spec, void* val) {
     assert(rv == CC_OK);
     if (oldv != nilptr) {
         lwarn("Override key %p=%p\n", spec, oldv);
-        crn_gc_free(oldv);
+        if (GC_is_heap_ptr(oldv) && GC_base(oldv) == oldv) crn_gc_free(oldv);
     }
 }
 void crn_lock_osthread() {
