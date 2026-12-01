@@ -532,15 +532,6 @@ static int crn_check_mchs_cb(uintptr_t key, void *val, void *arg) {
     return 0; /* continue */
 }
 
-typedef struct { int switching; } crn_switchcheck;
-
-static int crn_switching_cb(uintptr_t key, void *val, void *arg) {
-    crn_switchcheck *st = (crn_switchcheck *)arg;
-    machine *mc = (machine *)val;
-    if (mc != nilptr && atomic_getint(&mc->switching) != 0) st->switching = 1;
-    return 0;
-}
-
 // 等价 Crystal RWLock 的 read_lock：writer(stopworld) 优先。
 // 置 switching 前确认无 writer，置位后复查关闭采样竞态。
 static void crn_switch_begin(machine* mc) {
@@ -548,10 +539,14 @@ static void crn_switch_begin(machine* mc) {
         while (atomic_getint(&crn_gc_states.stopworld) != 0) {
             crn_sleepms_nohook(2); // ~2ms
         }
-        atomic_setint(&mc->switching, 1);
+        atomic_addint(&mc->switching, 1);
         if (atomic_getint(&crn_gc_states.stopworld) == 0) break;
-        atomic_setint(&mc->switching, 0);
+        atomic_addint(&mc->switching, -1);
     }
+}
+
+static void crn_switch_end(machine* mc) {
+    atomic_addint(&mc->switching, -1);
 }
 
 // Allocation-free equivalent of crn_check_mchs() for the fiber yield path.
@@ -572,7 +567,7 @@ void crn_fiber_forward(void* arg) {
     fiber* gr = (fiber*)arg;
     machine* mc = crn_machine_get(gr->mcid);
     assert(mc != nilptr);
-    atomic_setint(&mc->switching, 0);
+    crn_switch_end(mc);
     // crn_call_with_alloc_lock(crn_gc_setbottom1, gr);
     assert(gr->id>0);
     assert(gr->fnproc!=0);
@@ -745,7 +740,7 @@ void crn_fiber_suspend(fiber* gr) {
     crn_switch_begin(mc);
     corowp_transfer(&gr->coctx, gr->coctx0);
     lverb("coctx returned to workco fid %d mcid %d\n", gr->id, gr->mcid);
-    atomic_setint(&mc->switching, 0);
+    crn_switch_end(mc);
 }
 
 static int crn_machine_fault_handler(void* fault_address, void* user_arg) {
@@ -1259,22 +1254,22 @@ fiber* crn_sched_steal_ready_one(machine*mc) {
 }
 static
 int crn_sched_run_one(machine* mc, fiber* rungr) {
-    mc->curgr = rungr;
-    gcurgrid__ = rungr->id;
     rungr->coctx0 = &mc->coctx0;
     rungr->stksb = &mc->stksb;
     rungr->gchandle = mc->gchandle;
     rungr->mcid = mc->id;
     rungr->savefrm = mc->savefrm;
     crn_switch_begin(mc);
+    mc->curgr = rungr;
+    gcurgrid__ = rungr->id;
     crn_fiber_run(rungr);
-    atomic_setint(&mc->switching, 0);
     // 栈底不再在切换路径恢复；GC_push_other_roots 在扫描前按 mc->curgr
     // 设置当前 fiber 栈顶（无 fiber 时恢复 pthread 栈底），stop-world
     // 保证扫描窗口内没有 fiber 切换。
     // 所以下面必须先把 curgr 清掉，再调用可能触发 GC 分配的函数。
     gcurgrid__ = 0;
     mc->curgr = nilptr;
+    crn_switch_end(mc);
     crn_check_mchs(gnr__->mchs); // 栈底由扫描回调处理，此处 GC 分配不会丢根
 
     int pkreason = rungr->pkreason;
@@ -1868,8 +1863,15 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
     case GC_EVENT_PRE_STOP_WORLD: /* STOPWORLD_BEGIN */
     bv = atomic_casint(&crn_gc_states.stopworld, 0, 1); assert(bv);
     for (int i = 0; i < 500; i++) {
-        crn_switchcheck st = {0};
-        if (!crnmap_foreach(gnr__->mchs, crn_switching_cb, &st) || st.switching == 0) break;
+        bool switching = false;
+        for (int mcid = 1; mcid <= 5; mcid++) {
+            machine* mc = crn_machine_get_nolk(mcid);
+            if (mc != nilptr && atomic_getint(&mc->switching) != 0) {
+                switching = true;
+                break;
+            }
+        }
+        if (!switching) break;
         crn_sleepms_nohook(2); // ~2ms
     }
     break;
