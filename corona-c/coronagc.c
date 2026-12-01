@@ -133,13 +133,15 @@ void crn_gc_free(void* ptr) {
         // no-op by design: memory stays in the GC heap and is reclaimed later.
         // Callers must NOT assume reuse-after-free safety here; bzero'ing
         // "freed" memory actually zeroes live GC memory (see hchan close).
-        GC_FREE(ptr);
+		if (GC_is_heap_ptr(ptr) && GC_base(ptr)==ptr) { GC_FREE(ptr); }
+		else { free(ptr); crn_assert(0); }
     }
     crn_post_gclock(__func__);
 }
 void crn_gc_free_uncollectable(void* ptr) {
     crn_pre_gclock(__func__);
-    GC_FREE(ptr);
+	if (GC_is_heap_ptr(ptr) && GC_base(ptr)==ptr) { GC_FREE(ptr); }
+	else { free(ptr); crn_assert(0); }
     crn_post_gclock(__func__);
 }
 void* crn_gc_calloc(size_t n, size_t size) {

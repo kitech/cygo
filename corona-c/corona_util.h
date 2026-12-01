@@ -88,6 +88,10 @@ int crn_stack_fill_check(void* ptr, size_t len);
 int crn_stack_fill_chunk(void* ptr, size_t len);
 int crn_is_ptr_onstack(void* ptr, void* stkbtm, size_t stksz, int out);
 
+#define crn_assert(c) do { if (!(c)) { \
+    fprintf(stderr, "ASSERT %s:%d: %s\n", __FILE__, __LINE__, #c); \
+    abort(); } } while (0)
+
 /////////////////
 
 pid_t gettid();
