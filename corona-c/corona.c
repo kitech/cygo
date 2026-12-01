@@ -1663,8 +1663,12 @@ void crn_gc_push_other_roots1(void) {
             int grstate = atomic_getint((int*)&gr->state);
             executing_cnt += grstate == executing ? 1 : 0;
 
-            void* stktop = gr->stack.sptr;
-            void* stkbtm = ((void*)((uintptr_t)gr->stack.sptr) + gr->stack.ssze);
+            int used = atomic_getint((int*)&gr->used_stksz);
+            if (used <= 0) continue;
+            if (used > (int)gr->stack.ssze) used = (int)gr->stack.ssze;
+
+            void* stkbtm = gr->mystksb.mem_base;
+            void* stktop = (void*)((uintptr_t)stkbtm - used);
             ssize_t stksz = (ssize_t)stkbtm - (ssize_t)stktop;
 
             // linfo2("i/j=%d/%d id=%d state=%d(%s) pkrs=%d(%s) gr=%p\n",

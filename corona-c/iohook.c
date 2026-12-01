@@ -740,7 +740,7 @@ int __poll(struct pollfd fds[], nfds_t nfds, int timeout)
             }
             return rv;
         }
-        if (timeout > 0 && i > 0) {
+        if (timeout >= 0 && i > 0) {
             return 0;
         }
         if (rv < 0) {
