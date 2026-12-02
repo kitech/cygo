@@ -174,20 +174,22 @@ bool crnmap_foreach(crnmap *table, crnmap_iter_fn fn, void *arg) {
 // 随机摘除一个元素
 void* crnmap_takeone(crnmap* table) {
     void* val = nilptr;
-    Array* arr = nilptr;
 
     pmutex_lock(&table->mu);
-    int rv = hashtable_get_keys(table->ht, &arr);
-    assert(rv == CC_OK || rv == 2);
-    if (arr != nilptr) {
-        void* key = nilptr;
-        rv = array_get_at(arr, 0, (void**)&key);
-        assert(rv == CC_OK);
-        rv = hashtable_remove(table->ht, key, (void**)&val);
+    // 旧实现用 hashtable_get_keys() 先分配并拷贝全部 key 再取第一个：
+    // 每次摘取都是 O(n) 分配（n=当前 fiber 数，实测上万时每次约 100KB），
+    // 而调度器每派发一个 fiber 就调用一次，整体是 O(n^2) 的 GC 分配，
+    // 会把 GC 堆撑到几十 GB，进而让 hashtable resize 的 1MB 分配在
+    // GC_allochblk 里长扫描巨型 free block（表现为 corona2 卡死）。
+    // 这里改用迭代器直接取第一个非空 key，无分配。
+    HashTableIter iter;
+    TableEntry *te = NULL;
+    hashtable_iter_init(&iter, table->ht);
+    if (hashtable_iter_next(&iter, &te) != CC_ITER_END && te != NULL) {
+        enum cc_stat rv = hashtable_iter_remove(&iter, &val);
         assert(rv == CC_OK);
     }
     pmutex_unlock(&table->mu);
-    if (arr != nilptr) array_destroy(arr);
 
     return val;
 }

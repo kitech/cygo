@@ -158,6 +158,12 @@ void crn_gc_free_uncollectable(void* ptr) {
 }
 void* crn_gc_calloc(size_t n, size_t size) {
     // assert(atomic_getint(&crn_gc_states.incollect)==0); // or deadlock
+    // 与 crn_gc_malloc 一致：stopworld 期间不要进 GC，否则会与自定义
+    // stopworld 抢分配锁（hashtable resize 走这里，full 场景曾因此死锁）。
+#ifdef __APPLE__
+#else
+    crn_gc_deadlock_detect1();
+#endif
     crn_pre_gclock(__func__);
     void* ptr = GC_MALLOC(n*size);
     crn_post_gclock(__func__);
@@ -167,6 +173,11 @@ void* crn_gc_calloc(size_t n, size_t size) {
 }
 void* crn_gc_malloc_uncollectable(size_t size) {
     // assert(atomic_getint(&crn_gc_states.incollect)==0); // or deadlock
+    // 同 crn_gc_calloc：stopworld 期间不进 GC 分配路径。
+#ifdef __APPLE__
+#else
+    crn_gc_deadlock_detect1();
+#endif
     crn_pre_gclock(__func__);
     void* ptr = GC_MALLOC_UNCOLLECTABLE(size);
     crn_post_gclock(__func__);

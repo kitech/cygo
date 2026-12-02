@@ -107,10 +107,16 @@ int crn_mutex_lock(crn_mutex *mutex)
     if (!bv) {
         crn_procer_yield(-1, YIELD_TYPE_LOCK);
     }
-    crn_pre_gclock_proc(__func__);
-    int rv = pthread_mutex_lock(&mutex->lock);
-    assert(rv == 0);
-    crn_post_gclock_proc(__func__);
+    // 持锁 fiber 可能在 crn_sched() 里被 park（t07/s6 故意在临界区内让出）。
+    // 若这里阻塞在 pthread_mutex_lock 上，本线程就再没机会调度并恢复那个
+    // 持锁 fiber，形成同线程自锁（实测：mutex 的 __owner 正是阻塞线程自己）。
+    // 改用 trylock + 1ms 定时让出，保证线程始终能推进。
+    // 注意 crn_pre/post_gclock_proc 必须同线程配对，不能跨越 yield，故不再
+    // 在此包裹；trylock 路径本身不阻塞，不需要 GC 的“即将阻塞”标记。
+    int rv;
+    while ((rv = pthread_mutex_trylock(&mutex->lock)) != 0) {
+        crn_procer_yield(1000, YIELD_TYPE_NANOSLEEP);
+    }
     return rv;
 }
 int crn_mutex_trylock(crn_mutex *mutex)

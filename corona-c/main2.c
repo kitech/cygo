@@ -1115,6 +1115,12 @@ static void s23(void* arg) {
     (void)arg;
     int base = count_fds();
     if (base < 0) { leave(S23); return; }
+    // 并行场景（s24 epoll / s25 pipe / DNS 等）会在启动阶段各自打开一批
+    // 长期存活 fd；全进程计数在此期间一次性抬升，不能算 s23 泄漏。这里
+    // 跳过预热窗口，之后只检测相邻采样是否持续大幅增长：socketpair/pipe
+    // 真泄漏每个窗口（200 次）至少 +200，远大于任何场景的一次性 fd 集合。
+    int last = base;
+    int warm = 0;
     int n = 0;
     LOOP_WHILE(S23) {
         int sv[2];
@@ -1124,7 +1130,13 @@ static void s23(void* arg) {
         tick(S23, 0);
         if (++n >= 200) {
             int cur = count_fds();
-            CHECK(cur - base <= 16, "s23 fd growth base=%d cur=%d", base, cur);
+            if (warm < 3) {
+                warm++;
+            } else {
+                CHECK(cur - last <= 64,
+                      "s23 fd growth last=%d cur=%d base=%d", last, cur, base);
+            }
+            last = cur;
             n = 0;
             usleep(5 * 1000);
         }
@@ -1402,23 +1414,6 @@ int main(void) {
     linfo("main2: controller posted, waiting tid=%d\n", gettid());
     for (;;) {
         if (g_controller_done) break;
-        if (now_ms() > g_deadline_ms + 10000) {
-            /*
-             * controller 跑在 fiber 上：s2 无界造 fiber 时它可能被调度饥饿，
-             * 或 sleep 的 netpoller timer 唤醒丢失，永远回不到 drain/DONE。
-             * 主线程是真正的 OS 线程，这里按 controller 相同口径自己收尾，
-             * 避免 deadline+10s 硬退把整轮误判为失败。库层根因（派发饥饿/
-             * timer 唤醒）另行修复。
-             */
-            int posted = atomic_load(&g_posted);
-            int fin = atomic_load(&g_finished);
-            linfo("controller stalled; main fallback posted=%d finished=%d fails=%d\n",
-                  posted, fin, t_fails);
-            g_stopping = 1;
-            g_controller_rc = (t_fails > 0 || fin < posted) ? 1 : 0;
-            g_controller_done = 1;
-            break;
-        }
         sleep(1);
     }
     linfo("main2: controller done rc=%d\n", g_controller_rc);

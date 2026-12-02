@@ -417,7 +417,7 @@ static enum cc_stat resize(HashTable *t, size_t new_capacity)
     if (t->capacity == MAX_POW_TWO)
         return CC_ERR_MAX_CAPACITY;
 
-    TableEntry **new_buckets = t->mem_calloc(new_capacity, sizeof(TableEntry));
+    TableEntry **new_buckets = t->mem_calloc(new_capacity, sizeof(TableEntry*));
 
     if (!new_buckets)
         return CC_ERR_ALLOC;
