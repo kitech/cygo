@@ -199,8 +199,27 @@ void crn_call_with_alloc_lock(void*(*fnptr)(void* arg1), void* arg) {
 static void crn_finalizer_fwd(void* ptr, void* fnptr) {
     ((void (*)(void*))fnptr)(ptr);
 }
+// 返回 NULL 表示 ptr 是合法 GC 对象起始地址；否则返回具体原因。
+// 注意：GC_is_heap_ptr() 不是存活判定，已释放/unmap 的块仍可能返回 true；
+// 这里只能拦截 NULL、GC 未初始化、非 GC 指针和 interior pointer。
+static const char* crn_gc_ptr_reason(void* ptr) {
+    if (ptr == nilptr) { return "null"; }
+    if (!GC_is_init_called()) { return "gc-not-initialized"; }
+    if (!GC_is_heap_ptr(ptr)) { return "not-gc-heap"; }
+#ifndef GC_DEBUG
+    // GC_DEBUG 下 GC_base() 返回调试头而非用户指针，base==ptr 不成立。
+    if (GC_base(ptr) != ptr) { return "interior-pointer"; }
+#endif
+    return NULL;
+}
 void crn_set_finalizer(void* ptr, void(*ufin)(void* ptr)) {
-    assert(ptr!=nilptr);
+    const char* reason = crn_gc_ptr_reason(ptr);
+    if (reason != NULL) {
+        lerror("crn_set_finalizer drop invalid ptr=%p reason=%s ufin=%p caller=%p\n",
+               ptr, reason, (void*)(uintptr_t)ufin,
+               __builtin_return_address(0));
+        return;
+    }
     crn_pre_gclock(__func__);
     if (ufin == NULL) {
         GC_REGISTER_FINALIZER(ptr, NULL, NULL, NULL, NULL);

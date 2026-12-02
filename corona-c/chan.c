@@ -87,6 +87,7 @@ chan_t* chan_init(size_t capacity)
     {
         if (buffered_chan_init(chan, capacity) != 0)
         {
+            crn_set_finalizer(chan, nilptr);
             crn_gc_free(chan);
             return NULL;
         }
@@ -95,6 +96,7 @@ chan_t* chan_init(size_t capacity)
     {
         if (unbuffered_chan_init(chan) != 0)
         {
+            crn_set_finalizer(chan, nilptr);
             crn_gc_free(chan);
             return NULL;
         }
@@ -168,6 +170,7 @@ static int unbuffered_chan_init(chan_t* chan)
 // Releases the channel resources.
 void chan_dispose(chan_t* chan)
 {
+    crn_set_finalizer(chan, nilptr);
     if (chan_is_buffered(chan))
     {
         szqueue_dispose(chan->queue);

@@ -865,12 +865,18 @@ static void s13(void* arg) {
             size_t sz = (i % 8 == 0) ? 64 * 1024 : 128;
             void* p = (i % 3 == 0) ? crn_gc_calloc(1, sz) : crn_gc_malloc(sz);
             CHECK(p != nilptr, "s13 alloc");
-            if ((i % 5) == 0) {
-                crn_set_finalizer(p, s13_fin_cb);
-            }
             if ((i % 7) == 0) {
                 void* q = crn_gc_realloc(p, sz + 32);
                 CHECK(q != nilptr, "s13 realloc");
+                // GC_realloc() may free the old block but does not migrate an
+                // already-registered finalizer entry to the new address; the
+                // stale entry later makes GC_is_marked() dereference a freed
+                // hblk. Register only after the object has reached its final
+                // address.
+                p = q;
+            }
+            if ((i % 5) == 0) {
+                crn_set_finalizer(p, s13_fin_cb);
             }
             if ((i % 11) == 0) {
                 void* u = crn_gc_malloc_uncollectable(256);

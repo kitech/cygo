@@ -63,6 +63,7 @@ szqueue_t* szqueue_init(size_t capacity)
 // Releases the queue resources.
 void szqueue_dispose(szqueue_t* queue)
 {
+    crn_set_finalizer(queue, nilptr);
     crn_gc_free(queue->data);
     crn_gc_free(queue);
 }
