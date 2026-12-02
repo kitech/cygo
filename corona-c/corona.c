@@ -67,6 +67,7 @@ typedef struct machine {
     pmutex_t pkmu; // pack lock
     pcond_t pkcd;
     int parking;
+    int64_t wake_epoch; // 唤醒代数：signal 前自增，park 前快照比较用
     int switching;
     int sw_begin; // 诊断：crn_switch_begin 成功计数
     int sw_end;   // 诊断：crn_switch_end 计数
@@ -927,6 +928,9 @@ void crn_machine_signal(machine* mc) {
         return;
         assert(mc != nilptr);
     }
+    // 必须在取 pkmu 之前自增：配合 waiter 在持 pkmu 时比较快照，
+    // 覆盖“signal 落在 parking=true 与 cond_wait 之间”的丢唤醒窗口。
+    atomic_addi64(&mc->wake_epoch, 1);
     pmutex_lock(&mc->pkmu);
     int rv = pcond_signal(&mc->pkcd);
     pmutex_unlock(&mc->pkmu);
@@ -1035,6 +1039,7 @@ int crn_post_sized(coro_func fn, void*arg, size_t stksz) {
     if (qsz > 128) {
         linfo("wow so many ngrs %d\n", qsz);
     }
+    atomic_addi64(&mc->wake_epoch, 1); // 与 crn_machine_signal 同上
     pmutex_lock(&mc->pkmu);
     pcond_signal(&mc->pkcd);
     pmutex_unlock(&mc->pkmu);
@@ -1092,15 +1097,20 @@ static void* crn_procer1(void*arg) {
 
 
     for (;;) {
+        int64_t wake_epoch = atomic_geti64(&mc->wake_epoch);
         int newgn = crnqueue_size(mc->ngrs);
         int oldgn = crnmap_size(mc->grs);
         if (newgn == 0 && oldgn == 0) {
             pmutex_lock(&mc->pkmu);
             mc->parking = true;
+            // 丢唤醒防护：只比较快照，不在 pkmu 下调用取队列锁的函数
+            // （crn_post_sized 先入 ngrs 再自增 epoch 再 signal）。
+            if (atomic_geti64(&mc->wake_epoch) == wake_epoch) {
 	    struct timespec ts = {0};
 	    clock_gettime(CLOCK_REALTIME, &ts); // absolute time
 	    ts.tv_sec += 3600*24*365; // timeout period
 	    pcond_timedwait(&mc->pkcd, &mc->pkmu, &ts);
+            }
             mc->parking = false;
             pmutex_unlock(&mc->pkmu);
 	    continue;
@@ -1404,6 +1414,9 @@ static void* crn_procerx(void*arg) {
         // check global queue
         bool stopworld = atomic_getint(&gnr__->stopworld);
 	stopworld = false;
+        // park 丢唤醒防护：在检查 runq 之前取唤醒代数（不持 pkmu、不取
+        // runq 锁），park 时持 pkmu 只比较该快照。
+        int64_t wake_epoch = atomic_geti64(&mc->wake_epoch);
         if (!stopworld) {
             fiber* rungr = nilptr;
             rungr = crn_sched_get_ready_one(mc);
@@ -1438,8 +1451,14 @@ static void* crn_procerx(void*arg) {
             assert(rv == true);
             rv = pmutex_lock(&mc->pkmu);
             assert(rv==0);
-            rv = pcond_wait(&mc->pkcd, &mc->pkmu);
-            assert(rv==0);
+            // 若 epoch 已变说明 signal 在快照之后到达，跳过等待直接重查；
+            // 否则 cond_wait 会收到随后的 signal。此处只读 epoch，不调
+            // crnunique_size()，避免 pkmu -> runq锁 与 netpoller 的
+            // runq锁 -> GC锁、GC锁 -> pkmu 形成锁序环（曾致 main2 死锁）。
+            if (atomic_geti64(&mc->wake_epoch) == wake_epoch) {
+                rv = pcond_wait(&mc->pkcd, &mc->pkmu);
+                assert(rv==0);
+            }
             rv = atomic_casint(&mc->parking, true, false);
             assert(rv == true);
             pmutex_unlock(&mc->pkmu);

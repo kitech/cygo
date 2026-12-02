@@ -130,9 +130,17 @@ int crn_mutex_unlock(crn_mutex *mutex)
     // then release the real mutex before resuming: the woken fiber may run
     // immediately on this thread and lock mutex->lock itself
     void* wtgr = nilptr;
+    fiber* wgr = nilptr;
     pthread_mutex_lock(&mutex->qmu);
     atomic_setptr((void**)&mutex->holder, nilptr);
     int rv2 = crnqueue_poll(mutex->waitq, &wtgr);
+    if (wtgr != nilptr) {
+        // handoff 预约必须在 qmu 内发布：放到 qmu 释放之后就留下窗口，
+        // 第三个 fiber 会把 holder 从 nil CAS 成自己、抢走真实锁，随后被
+        // 唤醒的 waiter 在 pthread_mutex_lock 上堵死整个 worker 线程（t07）。
+        wgr = (fiber*)wtgr;
+        atomic_setptr((void**)&mutex->holder, wgr);
+    }
     pthread_mutex_unlock(&mutex->qmu);
     // empty queue is normal: nobody waiting
     assert(rv2 == CC_OK || rv2 == CC_ERR_OUT_OF_RANGE);
@@ -140,11 +148,9 @@ int crn_mutex_unlock(crn_mutex *mutex)
     crn_post_gclock_proc(__func__);
     assert(rv == 0);
 
-    if (wtgr != nilptr) {
+    if (wgr != nilptr) {
         // must pass the waker fiber's own id/mcid, not the unlocker's;
         // resume_one validates grid and silently drops otherwise -> deadlock
-        fiber* wgr = (fiber*)wtgr;
-        atomic_setptr((void**)&mutex->holder, wgr); // handoff reservation
         crn_procer_resume_one(wtgr, 0, wgr->id, wgr->mcid);
     }
     return rv;
