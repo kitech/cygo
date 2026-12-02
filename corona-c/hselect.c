@@ -268,8 +268,14 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
     goto retc;
 
  recv:
-    crn_selunlock(cas0, order0, ncases);
-    crn_procer_resume_one(gr, 0, hcdt->grid, hcdt->mcid);
+    {
+        // hcdt 来自 pass1，仍持全部 hc 锁；解锁前快照 grid/mcid，
+        // 否则 woken fiber 的 scase_free 释放 hcdt 后再读是 UAF。
+        int hgrid = hcdt->grid;
+        int hmcid = hcdt->mcid;
+        crn_selunlock(cas0, order0, ncases);
+        crn_procer_resume_one(gr, 0, hgrid, hmcid);
+    }
     linfo("syncrecv: cas0=%p hc=%p val=%p\n", cas0, hc, cas->hcelem);
     recvok = true;
     retline = __LINE__;

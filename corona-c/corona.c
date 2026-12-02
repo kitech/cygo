@@ -389,6 +389,9 @@ void crn_fiber_destroy(fiber* gr) {
             void* v = nilptr;
             int rv = array_get_at(specs, i, &v);
             assert(rv == CC_OK);
+            // specifics 值可能像 s16 一样是调用方自定义的非 GC 哨兵；只回收
+            // 真正的 GC 对象基址，避免对非 GC 指针 free()+assert。有效 GC 值
+            // 仍走显式 crn_gc_free。
             if (v != nilptr && GC_is_heap_ptr(v) && GC_base(v) == v) crn_gc_free(v);
         }
         array_destroy(specs);
@@ -875,9 +878,11 @@ machine* __attribute__((no_instrument_function))
 }
 
 void crn_machine_gradd(machine* mc, fiber* gr) {
+    // 先设 mcid 再入表：crn_get_fibers() 持表锁快照时不会看到 mcid 仍为 0
+    // 的“已加入 machine 但尚未归属”的窗口。
+    gr->mcid = mc->id;
     int rv = crnmap_add(mc->grs, (uintptr_t)(gr->id), gr);
     assert(rv == CC_OK);
-    gr->mcid = mc->id;
 }
 void crn_machine_grtorunq(machine* mc, int id) {
     int rv = crnunique_enqueue(mc->runq, (void*)(uintptr_t)id);
@@ -994,6 +999,7 @@ void crn_fiber_setspec(void* spec, void* val) {
     assert(rv == CC_OK);
     if (oldv != nilptr) {
         lwarn("Override key %p=%p\n", spec, oldv);
+        // 同 destroy：spec 值可能是调用方自定义非 GC 指针，仅回收 GC 基址。
         if (GC_is_heap_ptr(oldv) && GC_base(oldv) == oldv) crn_gc_free(oldv);
     }
 }

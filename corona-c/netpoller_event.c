@@ -154,10 +154,10 @@ evdata* evdata_new(int evtyp, void* data) {
 }
 void evdata_free(evdata* d) {
     // crn_raw_free(d);
-    // 该 evdata 可能仍被并发回调/drain 触碰（npstate 读改写）。此处
-    // GC_FREE 会忽略引用立即归还，loop 线程写到已复用内存会破坏 GC 堆。
-    // 事件本身仍由 event_free 摘除；evdata 交给 GC 在不可达时回收。
-    // crn_gc_free(d);
+    // 该 evdata 可能仍被并发回调/drain 触碰（npstate 读改写）。恢复显式
+    // 回收；回归若出现 loop 线程写已复用内存，说明 npreg 归属仍有缺口，
+    // 修归属而不是再注释掉。
+    crn_gc_free(d);
 }
 
 // drain 用：先 event_free（同步从 base 摘除，之后该事件不会再触发），

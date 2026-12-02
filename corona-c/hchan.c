@@ -15,9 +15,9 @@ crn_hcdata* crn_hcdata_new(fiber* gr) {
 void crn_hcdata_free(crn_hcdata* d) {
     d->rvelem = nilptr;
     // 该 hcdt 可能已被并发 waker/close 从 recvq/sendq 摘走，resume 路径
-    // 仍会读 grid/mcid；此处 GC_FREE 会绕过 libgc 的引用判断立即回收，
-    // 造成 use-after-free。交给 GC 在真正不可达时回收。
-    // crn_gc_free(d);
+    // 仍会读 grid/mcid。恢复显式回收；回归若复现 UAF，修 resume/归属，
+    // 不再用“交给 GC”掩盖。
+    crn_gc_free(d);
 }
 void crn_hcdata_woke_set(crn_hcdata*d, fiber* wkgr, crn_hchan* hc, int wkcase, void* elem) {
     d->wokeby = wkgr;
@@ -66,7 +66,10 @@ int crn_hchan_close(crn_hchan* hc) {
     // collect waiters first, then unlock and wake them: resume_one may run a
     // woken fiber on this same thread, and a select fiber re-locks hc->lock
     // first thing (crn_sellock) -> would self-deadlock while we hold it
-    crn_hcdata* wakers[512];
+    // 持锁期间完成 woke_set 并快照 gr/grid/mcid：解锁后 select 属主可能
+    // 释放 hcdt，再解引用就是 UAF。
+    struct crn_wake { fiber* gr; int grid; int mcid; };
+    struct crn_wake wakers[512];
     int nwake = 0;
     int qsz = hc->recvq->size;
     if (qsz > 0) { linfo("discard recvq %d\n", qsz); }
@@ -74,7 +77,11 @@ int crn_hchan_close(crn_hchan* hc) {
         crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
         if (hcdt == nilptr) break;
         if (hcdt->gr == nilptr) break;
-        wakers[nwake++] = hcdt;
+        wakers[nwake].gr = hcdt->gr;
+        wakers[nwake].grid = hcdt->grid;
+        wakers[nwake].mcid = hcdt->mcid;
+        crn_hcdata_woke_set(hcdt, mygr, hc, caseClose, nilptr);
+        nwake++;
     }
     qsz = hc->sendq->size;
     if (qsz > 0) { linfo("discard sendq %d\n", qsz); }
@@ -82,7 +89,11 @@ int crn_hchan_close(crn_hchan* hc) {
         crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->sendq);
         if (hcdt == nilptr) break;
         if (hcdt->gr == nilptr) break;
-        wakers[nwake++] = hcdt;
+        wakers[nwake].gr = hcdt->gr;
+        wakers[nwake].grid = hcdt->grid;
+        wakers[nwake].mcid = hcdt->mcid;
+        crn_hcdata_woke_set(hcdt, mygr, hc, caseClose, nilptr);
+        nwake++;
     }
     pmutex_unlock(&hc->lock);
 
@@ -91,10 +102,7 @@ int crn_hchan_close(crn_hchan* hc) {
     // these queues concurrently. GC reclaims them with hc.
 
     for (int i = 0; i < nwake; i++) {
-        crn_hcdata* hcdt = wakers[i];
-        fiber* gr = hcdt->gr;
-        crn_hcdata_woke_set(hcdt, mygr, hc, caseClose, nilptr);
-        crn_procer_resume_one(gr, 0, hcdt->grid, hcdt->mcid);
+        crn_procer_resume_one(wakers[i].gr, 0, wakers[i].grid, wakers[i].mcid);
         // hcdata_free(hcdt);
     }
 
@@ -136,11 +144,15 @@ int crn_hchan_send(crn_hchan* hc, void* data) {
         crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
         if (hcdt != nilptr) {
             fiber* gr = hcdt->gr;
+            // 持锁快照：解锁后 select 属主可能已 crn_hcdata_free(hcdt)，
+            // 再读 hcdt->grid/mcid 会读到已回收内存（mcid 变垃圾导致误 resume）。
+            int hgrid = hcdt->grid;
+            int hmcid = hcdt->mcid;
             // assert(gr->id == hcdt->grid);
             crn_hcdata_woke_set(hcdt, mygr, hc, caseRecv, data);
-            linfo("resume recver %d/%d by %d/%d\n", hcdt->grid, hcdt->mcid, mygr->id, mygr->mcid);
+            linfo("resume recver %d/%d by %d/%d\n", hgrid, hmcid, mygr->id, mygr->mcid);
             pmutex_unlock(&hc->lock);
-            crn_procer_resume_one(gr, 0, hcdt->grid, hcdt->mcid);
+            crn_procer_resume_one(gr, 0, hgrid, hmcid);
             return 1;
         }
 
@@ -175,11 +187,14 @@ int crn_hchan_send(crn_hchan* hc, void* data) {
 		fiber* gr = hcdt->gr;
 		if (gr != nilptr) {
 		    assert(gr->id == hcdt->grid);
+		    // 持锁快照，解锁后 hcdt 可能被 select 属主释放
+		    int hgrid = hcdt->grid;
+		    int hmcid = hcdt->mcid;
 		    crn_hcdata_woke_set(hcdt, mygr, hc, caseRecv, data);
 		    // unlock BEFORE resume: resume may run the woken fiber on
 		    // this same thread; it may immediately relock hc->lock
 		    pmutex_unlock(&hc->lock);
-		    crn_procer_resume_one(gr, 0, hcdt->grid, hcdt->mcid);
+		    crn_procer_resume_one(gr, 0, hgrid, hmcid);
 		    return 1;
 		}
 	    }
@@ -196,10 +211,13 @@ int crn_hchan_send(crn_hchan* hc, void* data) {
             fiber* gr = hcdt->gr;
             if (gr != nilptr) {
                 // assert(gr->id == hcdt->grid);
+                // 持锁快照，解锁后 hcdt 可能被 select 属主释放
+                int hgrid = hcdt->grid;
+                int hmcid = hcdt->mcid;
                 crn_hcdata_woke_set(hcdt, mygr, hc, caseRecv, data);
                 // unlock BEFORE resume, same reason as the branch above
                 pmutex_unlock(&hc->lock);
-                crn_procer_resume_one(gr, 0, hcdt->grid, hcdt->mcid);
+                crn_procer_resume_one(gr, 0, hgrid, hmcid);
                 return 1;
             }
 
@@ -241,9 +259,12 @@ int crn_hchan_recv(crn_hchan* hc, void** pdata) {
             fiber* gr = hcdt->gr;
             // assert(gr->id == hcdt->grid);
             *pdata = hcdt->sdelem;
-            linfo("resume sender %d/%d by %d/%d\n", hcdt->grid, hcdt->mcid, mygr->id, mygr->mcid);
+            // 持锁快照，解锁后 hcdt 可能被 select 属主释放
+            int hgrid = hcdt->grid;
+            int hmcid = hcdt->mcid;
+            linfo("resume sender %d/%d by %d/%d\n", hgrid, hmcid, mygr->id, mygr->mcid);
             pmutex_unlock(&hc->lock);
-            crn_procer_resume_one(gr, 0, hcdt->grid, hcdt->mcid);
+            crn_procer_resume_one(gr, 0, hgrid, hmcid);
             return 1;
         }
 
@@ -293,8 +314,11 @@ int crn_hchan_recv(crn_hchan* hc, void** pdata) {
 	    if (gr != nilptr) {
 		// assert(gr->id == hcdt->grid);
 		*pdata = hcdt->sdelem;
+		// 持锁快照，解锁后 hcdt 可能被 select 属主释放
+		int hgrid = hcdt->grid;
+		int hmcid = hcdt->mcid;
 		pmutex_unlock(&hc->lock);
-		crn_procer_resume_one(gr, 0, hcdt->grid, hcdt->mcid);
+		crn_procer_resume_one(gr, 0, hgrid, hmcid);
 		return 1;
 	    }
 
