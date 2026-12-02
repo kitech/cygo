@@ -19,6 +19,7 @@
 #include <signal.h>
 #include <sched.h>
 #include <sigsegv.h>
+#include <fcntl.h>
 
 // #include <private/pthread_support.h>
 #include <coro.h>
@@ -67,6 +68,11 @@ typedef struct machine {
     pcond_t pkcd;
     int parking;
     int switching;
+    int sw_begin; // 诊断：crn_switch_begin 成功计数
+    int sw_end;   // 诊断：crn_switch_end 计数
+    int sw_site;  // 诊断：最近一次 begin 的调用点（1=sched,2=forward,3=suspend）
+    int tid;      // 诊断：gettid()，用于 /proc 采样线程状态
+    int sw_rf;    // 诊断：本次 run_one 是否 first-run
     int wantgclock; // deprecated, should global value, not machine scope
     yieldinfo yinfo;
     struct GC_stack_base stksb;
@@ -102,6 +108,7 @@ extern void corowp_set_main_ctx(coro_context* ctx);
 extern void corowp_create(coro_context *ctx, coro_func coro, void *arg, void *sptr,  size_t ssze);
 extern void corowp_transfer(coro_context *prev, coro_context *next);
 extern void corowp_destroy (coro_context *ctx);
+extern void* corowp_mu_addr(void);
 extern int corowp_stack_alloc (coro_stack *stack, unsigned int size);
 extern void corowp_stack_free(coro_stack* stack);
 extern int gettid();
@@ -543,9 +550,11 @@ static void crn_switch_begin(machine* mc) {
         if (atomic_getint(&crn_gc_states.stopworld) == 0) break;
         atomic_addint(&mc->switching, -1);
     }
+    mc->sw_begin++;
 }
 
 static void crn_switch_end(machine* mc) {
+    mc->sw_end++;
     atomic_addint(&mc->switching, -1);
 }
 
@@ -582,7 +591,13 @@ void crn_fiber_forward(void* arg) {
     // 由 crn_sched_run_one 切回 pthread 栈后恢复。
 
     // 这个跳回ctx应该是不对的，有可能要跳到其他的gr而不是默认gr？
-    crn_switch_begin(mc);
+    // fiber 生命期内可能迁移到其它 machine；mc 是首次运行时捕获的，退出时
+    // 必须按当前 machine 记账，否则 switching 会永久失衡，GC stopworld 每次
+    // 等待超时后才强行标记，进而在真实切换窗口里扫到错误栈。
+    machine* mcx = crn_machine_get(gr->mcid);
+    assert(mcx != nilptr);
+    mcx->sw_site = 2;
+    crn_switch_begin(mcx);
     corowp_transfer(&gr->coctx, gr->coctx0); // 这句要写在函数fnproc退出之前？
 }
 
@@ -608,11 +623,9 @@ void crn_fiber_run_first(fiber* gr) {
 
     // uc_link 已在 corowp_create 里统一设置（指向本线程 main coro），不再
     // 在每个切换点重复赋值；entry 返回路径由 corowp_ucontext_corofwd 兜底 abort。
-    lverb("coctx before swapto workco fid %d mcid %d\n", gr->id, gr->mcid);
     // 对-DCORO_UCONTEXT/-DCORO_ASM等来说，这句是真正开始执行
     corowp_transfer(gr->coctx0, &gr->coctx);
     // corowp_transfer(&gr->coctx, gr->coctx0); // 这句要写在函数fnproc退出之前？
-    lverb("coctx returned to mainco fid %d mcid %d\n", gr->id, gr->mcid);
 }
 
 // 由于需要考虑线程的问题，不能直接在netpoller线程调用
@@ -625,9 +638,7 @@ void crn_fiber_resume(fiber* gr) {
 
     if (gr->myfrm != nilptr) crn_set_frame(gr->myfrm); // 恢复fiber的frame
     // 对-DCORO_UCONTEXT/-DCORO_ASM等来说，这句是真正开始执行
-    lverb("coctx before swapto workco fid %d mcid %d\n", gr->id, gr->mcid);
     corowp_transfer(gr->coctx0, &gr->coctx);
-    lverb("coctx returned to mainco fid %d mcid %d\n", gr->id, gr->mcid);
 }
 
 void crn_fiber_run(fiber* gr) {
@@ -737,10 +748,16 @@ void crn_fiber_suspend(fiber* gr) {
     // 由 crn_sched_run_one 切回 pthread 栈后恢复。
     machine* mc = crn_machine_get(gr->mcid);
     assert(mc != nilptr);
+    mc->sw_site = 3;
     crn_switch_begin(mc);
     corowp_transfer(&gr->coctx, gr->coctx0);
-    lverb("coctx returned to workco fid %d mcid %d\n", gr->id, gr->mcid);
-    crn_switch_end(mc);
+    machine* mcr = crn_machine_get(gr->mcid);
+    // resume 侧的 begin 是在当前 machine 上做的，必须减当前 machine。
+    crn_switch_end(mcr != nilptr ? mcr : mc);
+    if (mcr != nilptr && mcr->id != mc->id) {
+        lwarn("switch mcid mismatch suspend=%d resume=%d fid=%d\n",
+              mc->id, mcr->id, gr->id);
+    }
 }
 
 static int crn_machine_fault_handler(void* fault_address, void* user_arg) {
@@ -818,7 +835,10 @@ crn_machine_get(int id) {
         assert(id > 0);
     }
     machine* mc = 0;
-    int rv = crnmap_get(gnr__->mchs, (uintptr_t)id, (void**)&mc);
+    // mchs 在 crn_init() 建线程前填充，之后只读。读路径不能再拿 mchs->mu：
+    // GC 的 PRE_STOP_WORLD 可能在同线程持锁时等待其它 machine 退出切换
+    // 窗口，而那些 machine 正阻塞在 crn_machine_get 的这把锁上 -> 死锁。
+    int rv = crnmap_get_nolk(gnr__->mchs, (uintptr_t)id, (void**)&mc);
     assert(rv == CC_OK || rv == CC_ERR_KEY_NOT_FOUND);
     // linfo("get mc %d=%p\n", id, mc);
     if (mc == 0 && id != 1) {
@@ -833,7 +853,7 @@ crn_machine_get(int id) {
             lwarn("get mc %d=%p, found=%d, size=%d\n", id, mc, mc->id, crnmap_size(gnr__->mchs));
 
             machine* mc2 = 0;
-            int rv = crnmap_get(gnr__->mchs, (uintptr_t)id, (void**)&mc2);
+            int rv = crnmap_get_nolk(gnr__->mchs, (uintptr_t)id, (void**)&mc2);
             lwarn("get mc %d=%p found=%d\n", id, mc2, mc2->id);
             assert(rv == CC_OK);
         }
@@ -1003,7 +1023,9 @@ int crn_post_sized(coro_func fn, void*arg, size_t stksz) {
     assert(rv == CC_OK);
     int qsz = crnqueue_size(mc->ngrs);
     // dumphtkeys(gnr__->mchs);
-    checkhtkeys(gnr__->mchs);
+    // 不能在 fiber 上下文做会分配的校验：checkhtkeys -> crnmap_get_keys
+    // 会持 mchs->mu 再分配 Array，可能触发 GC 并与切换窗口互相等待。
+    crn_check_mchs_noalloc(gnr__->mchs);
     if (qsz > 128) {
         linfo("wow so many ngrs %d\n", qsz);
     }
@@ -1025,6 +1047,7 @@ void crn_procer_setname(int id) {
 static
 void* crn_procer_netpoller(void*arg) {
     machine* mc = (machine*)arg;
+    mc->tid = (int)gettid();
     gcurmcobj = mc;
     struct GC_stack_base stksb = {};
     GC_get_stack_base(&stksb);
@@ -1046,6 +1069,7 @@ void* crn_procer_netpoller(void*arg) {
 
 static void* crn_procer1(void*arg) {
     machine* mc = (machine*)arg;
+    mc->tid = (int)gettid();
     gcurmcobj = mc;
     struct GC_stack_base stksb = {};
     GC_get_stack_base(&stksb);
@@ -1259,6 +1283,8 @@ int crn_sched_run_one(machine* mc, fiber* rungr) {
     rungr->gchandle = mc->gchandle;
     rungr->mcid = mc->id;
     rungr->savefrm = mc->savefrm;
+    mc->sw_rf = !atomic_getint(&rungr->isresume);
+    mc->sw_site = 1;
     crn_switch_begin(mc);
     mc->curgr = rungr;
     gcurgrid__ = rungr->id;
@@ -1270,7 +1296,10 @@ int crn_sched_run_one(machine* mc, fiber* rungr) {
     gcurgrid__ = 0;
     mc->curgr = nilptr;
     crn_switch_end(mc);
-    crn_check_mchs(gnr__->mchs); // 栈底由扫描回调处理，此处 GC 分配不会丢根
+    // 每次 fiber 切换都做 mchs 校验必须用无分配版本：会分配版每切换一次就
+    // array_new/crnmap_get_keys -> crn_gc_calloc + crn_gc_free，制造巨量 GC
+    // 分配/回收压力（也是本次堆损坏的高频触发点）。见函数上方注释。
+    crn_check_mchs_noalloc(gnr__->mchs);
 
     int pkreason = rungr->pkreason;
     int curst = crn_fiber_getstate(rungr);
@@ -1345,6 +1374,7 @@ void crn_procer_yield_commit(machine* mc, fiber* gr) {
 }
 static void* crn_procerx(void*arg) {
     machine* mc = (machine*)arg;
+    mc->tid = (int)gettid();
     gcurmcobj = mc;
     GC_get_stack_base(&mc->stksb);
     // GC_register_my_thread(&mc->stksb);
@@ -1834,6 +1864,46 @@ static void crn_gc_stop_proc() {
     }
 }
 
+// 诊断用：GC 锁内不能调 snprintf/linfo，手写 itoa + write。
+static int crn_diag_itoa(char* b, int v) {
+    char t[12]; int m = 0; int neg = 0;
+    if (v < 0) { neg = 1; v = -v; }
+    if (v == 0) { t[m++] = '0'; }
+    while (v > 0 && m < 11) { t[m++] = (char)('0' + v % 10); v /= 10; }
+    int n = 0;
+    if (neg) b[n++] = '-';
+    while (m > 0) b[n++] = t[--m];
+    return n;
+}
+
+// 诊断：GC 锁内读取 /proc（open/read/close 均为 syscall，无 malloc）。
+static int crn_diag_readfile(const char* path, char* buf, int cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    int n = (int)read(fd, buf, cap - 1);
+    close(fd);
+    if (n < 0) n = 0;
+    buf[n] = 0;
+    return n;
+}
+static void crn_diag_path(char* dst, const char* a, int num, const char* b) {
+    int n = 0;
+    while (*a) dst[n++] = *a++;
+    n += crn_diag_itoa(dst + n, num);
+    while (*b) dst[n++] = *b++;
+    dst[n] = 0;
+}
+static int crn_diag_hex(char* b, uintptr_t v) {
+    const char* hx = "0123456789abcdef";
+    char t[2 * sizeof(uintptr_t)]; int m = 0;
+    if (v == 0) { b[0]='0'; return 1; }
+    while (v > 0 && m < (int)sizeof(t)) { t[m++] = hx[v & 0xf]; v >>= 4; }
+    int n = 0;
+    b[n++]='0'; b[n++]='x';
+    while (m > 0) b[n++] = t[--m];
+    return n;
+}
+
 // handler func split out, compared to v1
 static
 void crn_gc_on_collection_event2(GC_EventType evty) {
@@ -1866,6 +1936,14 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
     break;
     case GC_EVENT_PRE_STOP_WORLD: /* STOPWORLD_BEGIN */
     bv = atomic_casint(&crn_gc_states.stopworld, 0, 1); assert(bv);
+    struct timespec swt0, swt1;
+    clock_gettime(CLOCK_MONOTONIC, &swt0);
+    int b0[6] = {0}, d0[6] = {0};
+    for (int mcid = 1; mcid <= 5; mcid++) {
+        machine* m0 = crn_machine_get_nolk(mcid);
+        if (m0 != nilptr) { b0[mcid] = m0->sw_begin; d0[mcid] = m0->sw_end; }
+    }
+    bool still = true;
     for (int i = 0; i < 500; i++) {
         bool switching = false;
         for (int mcid = 1; mcid <= 5; mcid++) {
@@ -1875,8 +1953,158 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
                 break;
             }
         }
-        if (!switching) break;
+        if (!switching) { still = false; break; }
         crn_sleepms_nohook(2); // ~2ms
+    }
+    // 诊断：等待超时仍未收敛。GC 锁内不能用 linfo，直接 write 机器号+计数。
+    if (still) {
+        int bm = 0, bv = 0, bp = 0, bg = 0, bs = -1, bk = -1;
+        for (int mcid = 1; mcid <= 5; mcid++) {
+            machine* mc2 = crn_machine_get_nolk(mcid);
+            if (mc2 != nilptr) {
+                int v = atomic_getint(&mc2->switching);
+                if (v != 0) {
+                    bm = mcid; bv = v; bp = (int)mc2->parking;
+                    fiber* fg = mc2->curgr;
+                    if (fg != nilptr) {
+                        bg = fg->id;
+                        bs = crn_fiber_getstate(fg);
+                        bk = fg->pkreason;
+                    }
+                    break;
+                }
+            }
+        }
+        char b[256]; int n = 0;
+        b[n++]='S'; b[n++]='W'; b[n++]='T'; b[n++]='O';
+        b[n++]=' '; b[n++]='m'; b[n++]='=';
+        n += crn_diag_itoa(b + n, bm);
+        b[n++]=' '; b[n++]='v'; b[n++]='=';
+        n += crn_diag_itoa(b + n, bv);
+        b[n++]=' '; b[n++]='p'; b[n++]='=';
+        n += crn_diag_itoa(b + n, bp);
+        b[n++]=' '; b[n++]='g'; b[n++]='=';
+        n += crn_diag_itoa(b + n, bg);
+        b[n++]=' '; b[n++]='c'; b[n++]='=';
+        n += crn_diag_itoa(b + n, (int)gcurmcid__);
+        b[n++]=' '; b[n++]='s'; b[n++]='=';
+        n += crn_diag_itoa(b + n, bs);
+        b[n++]=' '; b[n++]='k'; b[n++]='=';
+        n += crn_diag_itoa(b + n, bk);
+        clock_gettime(CLOCK_MONOTONIC, &swt1);
+        long ems = (swt1.tv_sec - swt0.tv_sec) * 1000L
+                 + (swt1.tv_nsec - swt0.tv_nsec) / 1000000L;
+        b[n++]=' '; b[n++]='e'; b[n++]='=';
+        n += crn_diag_itoa(b + n, (int)ems);
+        b[n++]=' '; b[n++]='h'; b[n++]='m'; b[n++]='=';
+        n += crn_diag_hex(b + n, (uintptr_t)crnmap_mu_addr(gnr__->mchs));
+        b[n++]=' '; b[n++]='h'; b[n++]='c'; b[n++]='=';
+        n += crn_diag_hex(b + n, (uintptr_t)corowp_mu_addr());
+        b[n++]=' '; b[n++]='c'; b[n++]='t'; b[n++]='=';
+        n += crn_diag_itoa(b + n, (int)gettid());
+        b[n++]='\n';
+        (void)!write(2, b, n);
+        // 诊断：全部 machine 的 switching/begin/end 快照，定位是否有真泄漏
+        // 或 wide-hold（执行期 v==1）。GC 锁内保持 write+itoa，无分配。
+        for (int mcid = 1; mcid <= 5; mcid++) {
+            machine* m3 = crn_machine_get_nolk(mcid);
+            if (m3 == nilptr) continue;
+            int mv = atomic_getint(&m3->switching);
+            int mb = m3->sw_begin;
+            int md = m3->sw_end;
+            int mg = (m3->curgr != nilptr) ? m3->curgr->id : 0;
+            int ms = (m3->curgr != nilptr) ? crn_fiber_getstate(m3->curgr) : -1;
+            int mp = (int)m3->parking;
+            int mq = m3->sw_site;
+            int mrf = m3->sw_rf;
+            int mtid = m3->tid;
+            int* mw = (int*)crnmap_mu_addr(gnr__->mchs);
+            int mlk = mw[0];
+            int mown = mw[2];
+            int mb0 = m3->sw_begin - b0[mcid];
+            int md0 = m3->sw_end - d0[mcid];
+            char stc = '?';
+            char wbuf[48]; wbuf[0] = 0;
+            char ybuf[64]; ybuf[0] = 0;
+            char oyb[64]; oyb[0] = 0;
+            char ostc = '?';
+            if (mv != 0 && m3->tid > 0) {
+                char p[64], sb[256];
+                crn_diag_path(p, "/proc/self/task/", m3->tid, "/stat");
+                if (crn_diag_readfile(p, sb, sizeof sb) > 0) {
+                    char* rp = strrchr(sb, ')');
+                    if (rp != nilptr && rp[1] == ' ') stc = rp[2];
+                }
+                crn_diag_path(p, "/proc/self/task/", m3->tid, "/wchan");
+                if (crn_diag_readfile(p, wbuf, sizeof wbuf) > 0) {
+                    for (int z = 0; wbuf[z] != 0; z++) {
+                        if (wbuf[z] == '\n') { wbuf[z] = 0; break; }
+                    }
+                    if (wbuf[0] == 0) { wbuf[0]='-'; wbuf[1]=0; }
+                } else { wbuf[0]='-'; wbuf[1]=0; }
+                crn_diag_path(p, "/proc/self/task/", m3->tid, "/syscall");
+                if (crn_diag_readfile(p, ybuf, sizeof ybuf) > 0) {
+                    for (int z = 0; ybuf[z] != 0; z++) {
+                        if (ybuf[z] == '\n') { ybuf[z] = 0; break; }
+                    }
+                }
+                if (mown > 0 && mown != m3->tid) {
+                    char sb2[256];
+                    crn_diag_path(p, "/proc/self/task/", mown, "/stat");
+                    if (crn_diag_readfile(p, sb2, sizeof sb2) > 0) {
+                        char* rp = strrchr(sb2, ')');
+                        if (rp != nilptr && rp[1] == ' ') ostc = rp[2];
+                    }
+                    crn_diag_path(p, "/proc/self/task/", mown, "/syscall");
+                    if (crn_diag_readfile(p, oyb, sizeof oyb) > 0) {
+                        for (int z = 0; oyb[z] != 0; z++) {
+                            if (oyb[z] == '\n') { oyb[z] = 0; break; }
+                        }
+                    }
+                }
+            }
+            char c[600]; int q = 0;
+            c[q++]='M'; c[q++]=' '; c[q++]='i'; c[q++]='d'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mcid);
+            c[q++]=' '; c[q++]='v'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mv);
+            c[q++]=' '; c[q++]='b'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mb);
+            c[q++]=' '; c[q++]='d'; c[q++]='=';
+            q += crn_diag_itoa(c + q, md);
+            c[q++]=' '; c[q++]='B'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mb0);
+            c[q++]=' '; c[q++]='E'; c[q++]='=';
+            q += crn_diag_itoa(c + q, md0);
+            c[q++]=' '; c[q++]='q'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mq);
+            c[q++]=' '; c[q++]='f'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mrf);
+            c[q++]=' '; c[q++]='t'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mtid);
+            c[q++]=' '; c[q++]='l'; c[q++]='k'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mlk);
+            c[q++]=' '; c[q++]='o'; c[q++]='w'; c[q++]='n'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mown);
+            c[q++]=' '; c[q++]='g'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mg);
+            c[q++]=' '; c[q++]='s'; c[q++]='=';
+            q += crn_diag_itoa(c + q, ms);
+            c[q++]=' '; c[q++]='p'; c[q++]='=';
+            q += crn_diag_itoa(c + q, mp);
+            c[q++]=' '; c[q++]='s'; c[q++]='t'; c[q++]='=';
+            c[q++]=stc;
+            c[q++]=' '; c[q++]='w'; c[q++]='=';
+            for (int z = 0; wbuf[z] != 0 && q < 150; z++) c[q++]=wbuf[z];
+            c[q++]=' '; c[q++]='y'; c[q++]='=';
+            for (int z = 0; ybuf[z] != 0 && q < 380; z++) c[q++]=ybuf[z];
+            c[q++]=' '; c[q++]='O'; c[q++]='s'; c[q++]='t'; c[q++]='=';
+            c[q++]=ostc;
+            c[q++]=' '; c[q++]='O'; c[q++]='y'; c[q++]='=';
+            for (int z = 0; oyb[z] != 0 && q < 540; z++) c[q++]=oyb[z];
+            c[q++]='\n';
+            (void)!write(2, c, q);
+        }
     }
     break;
     case GC_EVENT_POST_STOP_WORLD: /* STOPWORLD_END */

@@ -96,6 +96,7 @@ enum cc_stat crnmap_get_nolk(crnmap *table, uintptr_t key, void **out) {
     enum cc_stat rv = hashtable_get(table->ht, (void*)key, out);
     return rv;
 }
+void* crnmap_mu_addr(crnmap *table) { return (void*)&table->mu; }
 enum cc_stat crnmap_remove(crnmap *table, uintptr_t key, void **out) {
     pmutex_lock(&table->mu);
     enum cc_stat rv = hashtable_remove(table->ht, (void*)key, out);
@@ -375,10 +376,20 @@ void crn_npreg_undo(fiber* gr, void* d) {
 //       跳过唤醒
 int crn_npreg_claim(void* d) {
     npreg_hdr* h = (npreg_hdr*)d;
-    int old = __atomic_exchange_n(&h->npstate, NPREG_CLAIMED, __ATOMIC_ACQ_REL);
-    if (old & (NPREG_CLAIMED | NPREG_DONE | NPREG_DRAINING)) { return 0; }
-    if (__atomic_load_n(&h->npstate, __ATOMIC_ACQUIRE) & NPREG_DYING) { return 2; }
-    return 1;
+    for (;;) {
+        int old = __atomic_load_n(&h->npstate, __ATOMIC_ACQUIRE);
+        // 已被认领/收尾/接管：只读不写。drain 可能正在释放 d，
+        // 旧代码的 exchange 会写坏已归还的 GC 内存。
+        if (old & (NPREG_CLAIMED | NPREG_DONE | NPREG_DRAINING)) { return 0; }
+        int exp = old;
+        // 只做 REGD(±DYING) -> 同值|CLAIMED 的 CAS，保留 DYING 位；
+        // 与 drain 的 fetch_or(DYING) 语义一致。
+        if (__atomic_compare_exchange_n(&h->npstate, &exp, old | NPREG_CLAIMED,
+                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (old & NPREG_DYING) { return 2; }
+            return 1;
+        }
+    }
 }
 // loop 线程回调收尾调用：标记 DONE，条目留给下一次 drain 释放
 // （本 fiber 已销毁时无人再 drain，弃置给 GC）
