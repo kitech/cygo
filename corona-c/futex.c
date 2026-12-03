@@ -115,7 +115,7 @@ int crn_mutex_lock(crn_mutex *mutex)
     // 在此包裹；trylock 路径本身不阻塞，不需要 GC 的“即将阻塞”标记。
     int rv;
     while ((rv = pthread_mutex_trylock(&mutex->lock)) != 0) {
-        crn_procer_yield(1000, YIELD_TYPE_NANOSLEEP);
+        crn_procer_yield(1000000, YIELD_TYPE_NANOSLEEP);
     }
     return rv;
 }
