@@ -70,7 +70,7 @@ static volatile int g_controller_rc = 0;
 enum {
     S1 = 0, S2, S3, S4, S5, S6, S7, S8, S9, S10,
     S11, S12, S13, S14, S15, S16, S17, S18, S19, S20,
-    S21, S22, S23, S24, S25, S26, S27, S_MAX
+    S21, S22, S23, S24, S25, S26, S27, S28, S_MAX
 };
 
 static const char* g_snames[S_MAX] = {
@@ -80,7 +80,7 @@ static const char* g_snames[S_MAX] = {
     "s13_gc",        "s14_sched",     "s15_pipepoll",  "s16_specifics",
     "s17_stackprobe","s18_overflow",  "s19_chanofchan","s20_semaphore",
     "s21_fairness",  "s22_closestate","s23_fdcheck",   "s24_epoll",
-    "s25_select",    "s26_fileio",    "s27_exit",
+    "s25_select",    "s26_fileio",    "s27_exit",      "s28_stackshrink",
 };
 
 static _Atomic int g_iter[S_MAX];
@@ -973,6 +973,25 @@ static void s17(void* arg) {
     leave(S17);
 }
 
+// ------------------------------------------------------- s28 stack shrink
+static void s28(void* arg) {
+    (void)arg;
+    tick(S28, 0);
+    void* addr = nilptr;
+    size_t size = 0;
+    int rv = crn_fiber_stackaddr_cur(&addr, &size);
+    CHECK(rv == 0, "s28 stackaddr rv=%d", rv);
+    // 按总栈大小取一半，不依赖 CRN_INIT_STACK_SIZE
+    int depth = (int)((size / 2) / 512);
+    linfo("s28 deep size=%lu depth=%d\n", (unsigned long)size, depth);
+    s17_recurse(depth);
+    LOOP_WHILE(S28) {
+        tick(S28, 1);
+        usleep(5 * 1000);      // 浅层连续 yield，触发 shrink
+    }
+    leave(S28);
+}
+
 // ------------------------------------------------------------------ s18 overflow
 static unsigned long s18_recurse(int d) {
     volatile unsigned char pad[1024];
@@ -1244,6 +1263,7 @@ static void* run_scenario(int id) {
     case S19: return s19; case S20: return s20;
     case S21: return s21; case S22: return s22; case S23: return s23;
     case S24: return s24; case S25: return s25; case S26: return s26;
+    case S28: return s28;
     default: return 0;
     }
 }

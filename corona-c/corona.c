@@ -219,18 +219,62 @@ static int crn_stack_try_grow(fiber* gr, void* fault_addr) {
     gr->guard_off = newg - base;
     int used = (int)(top - (newg + P));
     atomic_setint((int*)&gr->used_stksz, used);
+    if (used > gr->stack_max_used_size) gr->stack_max_used_size = used;
     atomic_addint(&gr->stack_grow_count, 1);
 
     char buf[192];
     int n = snprintf(buf, sizeof(buf),
-        "crn stack grow: grid=%d mcid=%d fault=%p guard=%p->%p used=%d size=%zu page=%zu reserve=%zu grow=%d shrink=%d\n",
+        "crn stack grow: grid=%d mcid=%d fault=%p guard=%p->%p used=%d size=%zu page=%zu reserve=%zu max=%d grow=%d shrink=%d\n",
         gr->id, gr->mcid, (void*)a, (void*)g, (void*)newg,
         used, gr->stksz, P, (size_t)(newg - lo),
-        gr->stack_grow_count, gr->stack_shrink_count);
+        gr->stack_max_used_size, gr->stack_grow_count, gr->stack_shrink_count);
     if (n > 0) {
         size_t len = (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf)-1);
         (void)!write(STDERR_FILENO, buf, len);
     }
+    return 1;
+}
+
+// yield 时如果 committed 远大于实际用量，把 guard 上移并释放物理页。
+static int crn_stack_try_shrink(fiber* gr, int used) {
+    size_t P = gr->guardsize;
+    uintptr_t base = (uintptr_t)gr->stkptr;
+    uintptr_t top = base + gr->stksz;
+    uintptr_t g = base + gr->guard_off;
+    size_t committed = (size_t)(top - (g + P));
+
+    int peak = gr->stack_max_used_size;
+    // 至少保留初始可用区，不再用 4 倍阈值
+    if (committed < (size_t)CRN_INIT_STACK_SIZE) return 0;
+    if ((size_t)used >= committed / 4) return 0;
+
+    size_t target = committed / 2;
+    if (target < CRN_INIT_STACK_SIZE) target = CRN_INIT_STACK_SIZE;
+    size_t need = (size_t)used + P*2;
+    if (target < need) target = need;
+    target = ((target + P - 1) / P) * P;
+    if (target >= committed) return 0;
+    // 小步不缩，避免抖动
+    if (committed - target < P) return 0;
+
+    uintptr_t newg = top - target - P;
+    if (newg <= g) return 0;
+
+#if defined(__APPLE__) && defined(MADV_FREE)
+    (void)madvise((void*)(g + P), (size_t)(newg - g), MADV_FREE);
+#elif defined(MADV_DONTNEED)
+    (void)madvise((void*)(g + P), (size_t)(newg - g), MADV_DONTNEED);
+#endif
+    if (mprotect((void*)g, (size_t)(newg + P - g), PROT_NONE) != 0) return 0;
+
+    gr->guard_off = newg - base;
+    atomic_setint((int*)&gr->used_stksz, used);
+    atomic_addint(&gr->stack_shrink_count, 1);
+
+    linfo("crn stack shrink: grid=%d mcid=%d guard=%p->%p committed=%zu->%zu used=%d max=%d size=%zu page=%zu shrink=%d\n",
+          gr->id, gr->mcid, (void*)g, (void*)newg,
+          committed, target, used, gr->stack_max_used_size,
+          gr->stksz, P, gr->stack_shrink_count);
     return 1;
 }
 
@@ -307,6 +351,7 @@ fiber* crn_fiber_new(int id, coro_func fn, void* arg) {
     gr->arg = arg;
     gr->stack_grow_count = 0;
     gr->stack_shrink_count = 0;
+    gr->stack_max_used_size = 0;
     // linfo("arg %p, fid %d \n", arg, id);
     extern HashTable* crnhashtable_new_uintptr();
     gr->specifics = crnhashtable_new_uintptr();
@@ -1604,6 +1649,9 @@ static int crn_fiber_mark_curstk_used(fiber* gr) {
     int used_stksz = gr->stack.ssze - ((uint64_t)((void*)&used_stkmark) - (uint64_t)(gr->stack.sptr));
     used_stksz -= sizeof(int)*2;
     // lverb("curstk inuse grid=%d mcid=%d stksz=%d\n", gr->id, gr->mcid, used_stksz);
+    if (used_stksz > gr->stack_max_used_size) {
+        gr->stack_max_used_size = used_stksz;
+    }
     if (used_stksz > gr->used_stksz) {
         int oldused = gr->used_stksz;
         gr->used_stksz = used_stksz;
@@ -1614,6 +1662,7 @@ static int crn_fiber_mark_curstk_used(fiber* gr) {
                   gr->id, gr->mcid, used_stksz, usable, gr->stack.ssze);
         }
     }
+    crn_stack_try_shrink(gr, used_stksz);
     return used_stksz;
 }
 int crn_procer_yield(int64_t fd, int ytype) {
@@ -2553,8 +2602,8 @@ static int crn_stats_snap_cb(uintptr_t key, void* val, void* arg) {
         s->nact += 1;
     }
     s->totmem += (int)gr->stack.ssze;
-    if ((int)gr->used_stksz > s->maxstk) {
-        s->maxstk = (int)gr->used_stksz;
+    if (gr->stack_max_used_size > s->maxstk) {
+        s->maxstk = gr->stack_max_used_size;
     }
     return 0;
 }
@@ -2621,7 +2670,8 @@ static int crn_fiber_snap_cb(uintptr_t key, void* val, void* arg) {
         o->state = atomic_getint((int*)&gr->state);
         o->pkreason = gr->pkreason;
         o->stksz = gr->stack.ssze;
-        o->used_stksz = gr->used_stksz;
+        // crn_fiber_info.used_stksz 的语义是 high-water mark，用峰值
+        o->used_stksz = gr->stack_max_used_size;
     }
     return 0;
 }

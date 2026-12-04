@@ -127,6 +127,7 @@ struct fiber {
     size_t guard_off; // 当前 guard 相对 stkptr 的偏移（grow 会下移）
     int stack_grow_count;   // guard 下移次数
     int stack_shrink_count; // shrink 次数（预留，当前为 0）
+    int stack_max_used_size; // 历史最大实际用量（shrink 不回落）
     coro_func fnproc;
     void* arg;
     coro_stack stack;
