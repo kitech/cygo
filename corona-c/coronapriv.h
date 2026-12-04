@@ -112,9 +112,8 @@ extern int crn_goid();
 
 // for fiber
 typedef struct coro_stack coro_stack;
-/* 兼容最小值；实际 guard 大小/偏移用运行时页大小（见 crn_fiber_new2 的
- * crn_pagesize()）。corona 在每 fiber 栈低端保留一页给 libco 的 handle，
- * 第二页 mprotect 成 PROT_NONE 作为 guard。 */
+/* 兼容最小值；实际布局 [handle][reserve][guard][usable]，页大小运行时取。
+ * guard 是 PROT_NONE，溢出时下移；reserve 是 grow 空间。 */
 #define CRN_FIBER_GUARD_SIZE 4096
 typedef enum grstate {nostack=0, runnable, executing, waiting, finished, } grstate;
 extern const char* grstate2str(grstate s);
@@ -125,6 +124,9 @@ struct fiber {
     int usemmap;
     int libcmalloc;
     size_t guardsize;
+    size_t guard_off; // 当前 guard 相对 stkptr 的偏移（grow 会下移）
+    int stack_grow_count;   // guard 下移次数
+    int stack_shrink_count; // shrink 次数（预留，当前为 0）
     coro_func fnproc;
     void* arg;
     coro_stack stack;

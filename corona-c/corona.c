@@ -42,8 +42,9 @@ static void crn_sp_cache_self();
 static void crn_fault_detect_init(void);
 static void crn_fault_altstack_install(void);
 
-// 初始可用栈 16K；总大小 = 16K + 2 页（handle + guard）
+// 初始可用 16K；最大可用 2M；总 VA = MAX + 2 页
 #define CRN_INIT_STACK_SIZE (2048*1024)
+#define CRN_MAX_STACK_SIZE  (2*1024*1024)
 // 64K, stack overflow altstk（SIGSTKSZ 在部分 libc 非编译期常量）
 static __thread char crn_sigso_altstack[64*1024];
 
@@ -199,6 +200,40 @@ static int crn_global_fault_handler(void* fault_address, int serious) {
 // Go Stack Design Proposal
 // * The current implementation supports stack shrinking (when less than 1/4 of the stack is used). I guess we can shrink stack with MADV_DONTNEED. * Stack
 
+// guard fault 时把 guard 下移并提交 [fault_page, guard+P)；
+// 成功返回 1（fault 指令可重试），失败返回 0（真溢出）。
+static int crn_stack_try_grow(fiber* gr, void* fault_addr) {
+    uintptr_t base = (uintptr_t)gr->stkptr;
+    size_t P = gr->guardsize;
+    uintptr_t top = base + gr->stksz;
+    uintptr_t lo = base + P; // handle 顶部
+    uintptr_t g = base + gr->guard_off;
+    uintptr_t a = (uintptr_t)fault_addr;
+
+    if (a < lo || a >= top) return 0;   // handle/越界
+    if (a >= g + P) return 0;           // 不在 reserve/guard
+    uintptr_t newg = (a / P) * P - P;
+    if (newg < lo) return 0;            // reserve 用完
+    if (mprotect((void*)(newg + P), (size_t)(g - newg),
+                 PROT_READ|PROT_WRITE) != 0) return 0;
+    gr->guard_off = newg - base;
+    int used = (int)(top - (newg + P));
+    atomic_setint((int*)&gr->used_stksz, used);
+    atomic_addint(&gr->stack_grow_count, 1);
+
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf),
+        "crn stack grow: grid=%d mcid=%d fault=%p guard=%p->%p used=%d size=%zu page=%zu reserve=%zu grow=%d shrink=%d\n",
+        gr->id, gr->mcid, (void*)a, (void*)g, (void*)newg,
+        used, gr->stksz, P, (size_t)(newg - lo),
+        gr->stack_grow_count, gr->stack_shrink_count);
+    if (n > 0) {
+        size_t len = (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf)-1);
+        (void)!write(STDERR_FILENO, buf, len);
+    }
+    return 1;
+}
+
 // user_arg should be Fiber*
 static int crn_fiber_fault_handler(void* fault_address, void* user_arg) {
     lerror("fiber fault: addr %p, arg %p\n", fault_address, user_arg);
@@ -207,7 +242,7 @@ static int crn_fiber_fault_handler(void* fault_address, void* user_arg) {
 
     crn_is_ptr_onstack(fault_address, gr->stkptr, gr->stksz, 1);
     int inprot = crn_is_ptr_onstack(fault_address,
-                                    (char*)gr->stkptr + gr->guardsize,
+                                    (char*)gr->stkptr + gr->guard_off,
                                     gr->guardsize, 1);
     int rv = 0;
 
@@ -242,6 +277,7 @@ static int crn_fiber_fault_handler(void* fault_address, void* user_arg) {
         return 1;
     }
 
+    if (crn_stack_try_grow(gr, fault_address)) return 1;
     return 0;// todo return non zero for handler job done
 }
 
@@ -269,6 +305,8 @@ fiber* crn_fiber_new(int id, coro_func fn, void* arg) {
     gr->id = id;
     gr->fnproc = fn;
     gr->arg = arg;
+    gr->stack_grow_count = 0;
+    gr->stack_shrink_count = 0;
     // linfo("arg %p, fid %d \n", arg, id);
     extern HashTable* crnhashtable_new_uintptr();
     gr->specifics = crnhashtable_new_uintptr();
@@ -292,16 +330,18 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     int libcmalloc = 0;
     size_t guardsize = crn_pagesize();
     size_t meta = guardsize*2; // handle page + guard page
-    size_t usable = stksz;     // 入参是可用区
+    size_t usable = stksz;     // 入参是初始可用区
     void *stkptr = nilptr;
     int rv = 0;
 
     gr->guardsize = guardsize;
     gr->libcmalloc = libcmalloc;
     gr->usemmap = usemmap;
-    // T = U + M；不放大、不取整
-    assert(usable > 0);
-    stksz = usable + meta;
+    // T = MAX + M；guard 初始位置由初始可用区反推
+    assert(usable > 0 && usable <= CRN_MAX_STACK_SIZE);
+    stksz = CRN_MAX_STACK_SIZE + meta;
+    size_t guard_off = stksz - guardsize - usable;
+    gr->guard_off = guard_off;
 
     if (libcmalloc) {
         // stkptr = malloc(stksz);
@@ -310,11 +350,9 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
         // rv = madvise(stkptr, guardsize, MADV_DONTNEED); assert(rv==0);
     } else if (usemmap) {
         // size_t virtsize = 4*1024*1024;
-        size_t virtsize = 0;
 	// |MAP_STACK|MAP_GROWSDOWN seem's affect gc
-        stkptr = mmap(NULL, virtsize + stksz, PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        stkptr = mmap(NULL, stksz, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
         assert(stkptr!=MAP_FAILED);
-        stksz += virtsize;
         // rv = madvise(stkptr, guardsize, MADV_DONTNEED); assert(rv==0);
     }else{
         // corowp_stack_alloc(&gr->stack, stksz);
@@ -328,20 +366,21 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     gr->stack.sptr = (void*)stkptr; // no need jump guard page
     gr->stack.ssze = stksz;
 
-    /* [handle page][guard page][stack ...]: libco's handle lives in the first
-     * page, so the guard is the second page. Page size is runtime (4K/16K). */
-    memset((char*)stkptr + guardsize, 123, guardsize);
-    // MID = M + U/2；U 小于 8K 时放不下 4K canary
+    /* [handle][reserve][guard][usable]：reserve/guard 由 mmap PROT_NONE 提供 */
+    rv = mprotect((char*)stkptr, guardsize, PROT_READ|PROT_WRITE);
+    assert(rv == 0);
+    rv = mprotect((char*)stkptr + guard_off + guardsize,
+                  stksz - (guard_off + guardsize), PROT_READ|PROT_WRITE);
+    assert(rv == 0);
+
+    // MID = U/2（初始可用区中点）
     if (usable >= 8192) {
-        gr->stkmid = (void*)((uintptr_t)stkptr + meta + usable/2 - 2048);
+        gr->stkmid = (void*)((uintptr_t)stkptr + guard_off + guardsize
+                             + usable/2 - 2048);
         memset(gr->stkmid, 123, 4096);
     } else {
         gr->stkmid = nilptr;
     }
-
-    rv = mprotect((char*)stkptr + guardsize, guardsize, PROT_NONE);
-    if(rv != 0) { lerror("rv=%d, errno=%d, errstr=%s\n", rv, errno, strerror(errno)); }
-    assert(rv == 0);
     // ucontext 栈从 sptr+stksz 向下生长；libgc stack_end 是栈顶高地址(+1)
     gr->mystksb.mem_base = (void*)((uintptr_t)gr->stack.sptr + stksz);
     // GC_add_roots(stkptr, stkptr+stksz);
@@ -370,19 +409,8 @@ static void crn_fiber_checkstk(fiber* gr) {
             linfo("changedmid gr=%d pos=%d %d\n", grid, changedmid, ((char*)gr->stkmid)[changedmid]);
         }
     }
-    int changed = memchanged((char*)gr->stkptr + gr->guardsize,
-                             123, gr->guardsize);
-    if (changed >= 0) {
-        linfo("changed gr=%d pos=%d %d\n", grid, changed,
-              ((char*)gr->stkptr + gr->guardsize)[changed]);
-    }
-    assert(changed == -1);
 }
 void crn_fiber_destroy(fiber* gr) {
-    // guard 是 PROT_NONE；先临时放开读，供 canary 检查
-    int rv0 = mprotect((char*)gr->stkptr + gr->guardsize, gr->guardsize, PROT_READ);
-    assert(rv0 == 0);
-
     crn_fiber_checkstk(gr);
     crn_set_finalizer(gr, nilptr);
     int state = crn_fiber_getstate(gr);
@@ -417,10 +445,6 @@ void crn_fiber_destroy(fiber* gr) {
     // linfo("gr %d on %d, freed %d, %d\n", grid, mcid, ssze, sizeof(fiber));
     corowp_destroy(&gr->coctx);
     if (gr->stack.sptr != 0) {
-        int rv = mprotect((char*)gr->stkptr + gr->guardsize,
-                          gr->guardsize, PROT_READ|PROT_WRITE);
-        assert(rv == 0);
-
         // todo
         corona* nr = gnr__;
 	if (nr->rtsets->use_libsigsegv) {
@@ -1003,6 +1027,10 @@ static void crn_fault_detect_handler(int sig, siginfo_t* si, void* uctx) {
     if (gr != nilptr && addr != nilptr &&
         addr >= (void*)gr->stkptr &&
         addr < (void*)((char*)gr->stkptr + gr->stksz)) {
+        if (crn_stack_try_grow(gr, addr)) {
+            crn_in_fault_handler = 0;
+            return;
+        }
         long used = (long)((char*)gr->stkptr + gr->stksz - (char*)addr);
         char buf[192];
         int n = snprintf(buf, sizeof(buf),
