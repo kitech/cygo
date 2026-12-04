@@ -17,6 +17,7 @@ corona* crn_init_and_wait_done();
 void* crn_set_thread_createcb(void(*fn)(void*arg), void* arg);
 
 int crn_post(void(*fn)(void*arg), void*arg);
+/* stksz = 可用栈大小（不含 handle/guard 两页） */
 int crn_post_sized(void(*fn)(void*arg), void*arg, size_t stksz);
 void crn_sched();
 int crn_goid();

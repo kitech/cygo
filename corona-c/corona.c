@@ -42,10 +42,8 @@ static void crn_sp_cache_self();
 static void crn_fault_detect_init(void);
 static void crn_fault_altstack_install(void);
 
-#define dftstksz (128*1024)
-// const int dftstksz = 128*1024;
-const int dftstkusz = dftstksz/8; // unit size by sizeof(void*)
-const int vastkusz = 2*1024*1024; // mmap/VirtualAlloc stack size
+// 初始可用栈 16K；总大小 = 16K + 2 页（handle + guard）
+#define CRN_INIT_STACK_SIZE (2048*1024)
 // 64K, stack overflow altstk（SIGSTKSZ 在部分 libc 非编译期常量）
 static __thread char crn_sigso_altstack[64*1024];
 
@@ -293,14 +291,17 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     int usemmap = 1; // when usemmap, virtual alloc, stksz is will be modified
     int libcmalloc = 0;
     size_t guardsize = crn_pagesize();
+    size_t meta = guardsize*2; // handle page + guard page
+    size_t usable = stksz;     // 入参是可用区
     void *stkptr = nilptr;
     int rv = 0;
 
     gr->guardsize = guardsize;
     gr->libcmalloc = libcmalloc;
     gr->usemmap = usemmap;
-    // use a virt big memory, so no stack growth needed
-    if (usemmap) { stksz = vastkusz>stksz ? vastkusz : stksz ; }
+    // T = U + M；不放大、不取整
+    assert(usable > 0);
+    stksz = usable + meta;
 
     if (libcmalloc) {
         // stkptr = malloc(stksz);
@@ -330,8 +331,13 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     /* [handle page][guard page][stack ...]: libco's handle lives in the first
      * page, so the guard is the second page. Page size is runtime (4K/16K). */
     memset((char*)stkptr + guardsize, 123, guardsize);
-    gr->stkmid = (void*)((uintptr_t)stkptr + stksz/2 - 2048);
-    memset(gr->stkmid, 123, 4096);
+    // MID = M + U/2；U 小于 8K 时放不下 4K canary
+    if (usable >= 8192) {
+        gr->stkmid = (void*)((uintptr_t)stkptr + meta + usable/2 - 2048);
+        memset(gr->stkmid, 123, 4096);
+    } else {
+        gr->stkmid = nilptr;
+    }
 
     rv = mprotect((char*)stkptr + guardsize, guardsize, PROT_NONE);
     if(rv != 0) { lerror("rv=%d, errno=%d, errstr=%s\n", rv, errno, strerror(errno)); }
@@ -358,9 +364,11 @@ static int memchanged(void* ptr, int c, size_t n) {
 }
 static void crn_fiber_checkstk(fiber* gr) {
     int grid = gr->id;
-    int changedmid = memchanged(gr->stkmid, 123, 4096);
-    if (changedmid >= 0) {
-        linfo("changedmid gr=%d pos=%d %d\n", grid, changedmid, ((char*)gr->stkmid)[changedmid]);
+    if (gr->stkmid != nilptr) {
+        int changedmid = memchanged(gr->stkmid, 123, 4096);
+        if (changedmid >= 0) {
+            linfo("changedmid gr=%d pos=%d %d\n", grid, changedmid, ((char*)gr->stkmid)[changedmid]);
+        }
     }
     int changed = memchanged((char*)gr->stkptr + gr->guardsize,
                              123, gr->guardsize);
@@ -1138,7 +1146,7 @@ int crn_post_sized(coro_func fn, void*arg, size_t stksz) {
     return id;
 }
 int crn_post(coro_func fn, void*arg) {
-    return crn_post_sized(fn, arg, dftstksz);
+    return crn_post_sized(fn, arg, CRN_INIT_STACK_SIZE);
 }
 
 static
@@ -1571,7 +1579,7 @@ static int crn_fiber_mark_curstk_used(fiber* gr) {
     if (used_stksz > gr->used_stksz) {
         int oldused = gr->used_stksz;
         gr->used_stksz = used_stksz;
-        int usable = (int)gr->stack.ssze - (int)gr->guardsize*2;
+        int usable = (int)gr->stack.ssze - (int)(gr->guardsize*2);
         int limit = usable * 3 / 4;
         if (oldused < limit && used_stksz >= limit) {
             lwarn("stack high grid=%d mcid=%d used=%d usable=%d size=%zu\n",
