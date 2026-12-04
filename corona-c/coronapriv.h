@@ -112,9 +112,9 @@ extern int crn_goid();
 
 // for fiber
 typedef struct coro_stack coro_stack;
-/* corona reserves this many bytes at the low end of every fiber stack and
- * mprotects them PROT_READ (see crn_fiber_new2). libco must not place its
- * saved-register block there. */
+/* 兼容最小值；实际 guard 大小/偏移用运行时页大小（见 crn_fiber_new2 的
+ * crn_pagesize()）。corona 在每 fiber 栈低端保留一页给 libco 的 handle，
+ * 第二页 mprotect 成 PROT_READ 作为 guard。 */
 #define CRN_FIBER_GUARD_SIZE 4096
 typedef enum grstate {nostack=0, runnable, executing, waiting, finished, } grstate;
 extern const char* grstate2str(grstate s);

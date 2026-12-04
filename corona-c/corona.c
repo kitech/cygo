@@ -207,8 +207,8 @@ static int crn_fiber_fault_handler(void* fault_address, void* user_arg) {
 
     crn_is_ptr_onstack(fault_address, gr->stkptr, gr->stksz, 1);
     int inprot = crn_is_ptr_onstack(fault_address,
-                                    (char*)gr->stkptr + CRN_FIBER_GUARD_SIZE,
-                                    CRN_FIBER_GUARD_SIZE, 1);
+                                    (char*)gr->stkptr + gr->guardsize,
+                                    gr->guardsize, 1);
     int rv = 0;
 
     if (0 && inprot) {
@@ -217,13 +217,15 @@ static int crn_fiber_fault_handler(void* fault_address, void* user_arg) {
 
         size_t stksz = gr->stksz*2;
         void* stkptr = gr->stkptr-gr->stksz;
-        assert((size_t)stkptr % 4096 == 0);
+        // signal 上下文里不能调 sysconf/getpagesize；guardsize 创建时已算好
+        size_t pg = gr->guardsize;
+        assert((size_t)stkptr % pg == 0);
         void* ptr = mmap(stkptr, stksz, PROT_WRITE|PROT_EXEC, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED, -1, 0);
         if(ptr==MAP_FAILED) lerror("mmap failed %d %s\n", errno, strerror(errno));
         assert(ptr!=MAP_FAILED);
         lwarn("gr %d stack growthed %p=?%p to %lu\n", gr->id, ptr, stkptr, stksz);
 
-        rv = mprotect(gr->stkptr, 4096, PROT_WRITE);
+        rv = mprotect(gr->stkptr, pg, PROT_WRITE);
         assert(rv==0);
         ((char*)(gr->stkptr))[1000] = 99;
         // rv = munmap(gr->stkptr, gr->stksz);
@@ -232,7 +234,7 @@ static int crn_fiber_fault_handler(void* fault_address, void* user_arg) {
         memset(ptr, 123, stksz);
         memcpy(ptr+gr->stksz, savestk, gr->stksz);
         free(savestk);
-        rv = mprotect(ptr, 4096, PROT_READ);
+        rv = mprotect(ptr, pg, PROT_READ);
         assert(rv==0);
 
         gr->stkptr = stkptr;
@@ -288,7 +290,7 @@ static grstate crn_fiber_getstate(fiber* gr) {
 void crn_fiber_new2(fiber*gr, size_t stksz) {
     int usemmap = 1; // when usemmap, virtual alloc, stksz is will be modified
     int libcmalloc = 0;
-    size_t guardsize = CRN_FIBER_GUARD_SIZE;
+    size_t guardsize = crn_pagesize();
     void *stkptr = nilptr;
     int rv = 0;
 
@@ -324,13 +326,12 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     gr->stack.ssze = stksz;
 
     /* [handle page][guard page][stack ...]: libco's handle lives in the first
-     * page, so the guard is the second page. */
-    memset((char*)stkptr + CRN_FIBER_GUARD_SIZE, 123, CRN_FIBER_GUARD_SIZE);
+     * page, so the guard is the second page. Page size is runtime (4K/16K). */
+    memset((char*)stkptr + guardsize, 123, guardsize);
     gr->stkmid = (void*)((uintptr_t)stkptr + stksz/2 - 2048);
     memset(gr->stkmid, 123, 4096);
 
-    rv = mprotect((char*)stkptr + CRN_FIBER_GUARD_SIZE,
-                  CRN_FIBER_GUARD_SIZE, PROT_READ);
+    rv = mprotect((char*)stkptr + guardsize, guardsize, PROT_READ);
     if(rv != 0) { lerror("rv=%d, errno=%d, errstr=%s\n", rv, errno, strerror(errno)); }
     assert(rv == 0);
     // ucontext 栈从 sptr+stksz 向下生长；libgc stack_end 是栈顶高地址(+1)
@@ -359,11 +360,11 @@ static void crn_fiber_checkstk(fiber* gr) {
     if (changedmid >= 0) {
         linfo("changedmid gr=%d pos=%d %d\n", grid, changedmid, ((char*)gr->stkmid)[changedmid]);
     }
-    int changed = memchanged((char*)gr->stkptr + CRN_FIBER_GUARD_SIZE,
-                             123, CRN_FIBER_GUARD_SIZE);
+    int changed = memchanged((char*)gr->stkptr + gr->guardsize,
+                             123, gr->guardsize);
     if (changed >= 0) {
         linfo("changed gr=%d pos=%d %d\n", grid, changed,
-              ((char*)gr->stkptr + CRN_FIBER_GUARD_SIZE)[changed]);
+              ((char*)gr->stkptr + gr->guardsize)[changed]);
     }
     assert(changed == -1);
 }
@@ -402,8 +403,8 @@ void crn_fiber_destroy(fiber* gr) {
     // linfo("gr %d on %d, freed %d, %d\n", grid, mcid, ssze, sizeof(fiber));
     corowp_destroy(&gr->coctx);
     if (gr->stack.sptr != 0) {
-        int rv = mprotect((char*)gr->stkptr + CRN_FIBER_GUARD_SIZE,
-                          CRN_FIBER_GUARD_SIZE, PROT_READ|PROT_WRITE);
+        int rv = mprotect((char*)gr->stkptr + gr->guardsize,
+                          gr->guardsize, PROT_READ|PROT_WRITE);
         assert(rv == 0);
 
         // todo
@@ -2309,6 +2310,8 @@ void crn_init_intern() {
     // extern void crn_dump_libc_plt(); crn_dump_libc_plt();
     // extern int install_hook_function(); install_hook_function();
     // exit(-1);
+    // 页大小必须在任何 fiber/machine 线程创建前确定
+    crn_pagesize_init();
     srand(time(0));
     crn_loglvl_forenv();
     extern void (*crn_pre_gclock_fn)();

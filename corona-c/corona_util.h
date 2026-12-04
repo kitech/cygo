@@ -183,4 +183,10 @@ void crn_logunlock();
 #define assertf(condexpr, fmtstr, ...) \
     if (!(condexpr)) { lerror(fmtstr __VA_OPT__(,) __VA_ARGS__); }; assert(condexpr)
 
+/* 运行时页大小（Linux/Android 4K 或 16K、macOS/BSD、Windows 等）。
+ * crn_pagesize_init 在建线程前调用一次；之后 crn_pagesize() 只读缓存。
+ * 未初始化时返回探测值，不写共享变量，避免首次并发调用竞争。 */
+void crn_pagesize_init(void);
+size_t crn_pagesize(void);
+
 #endif

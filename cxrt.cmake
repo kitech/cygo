@@ -93,6 +93,32 @@ set(cltc_c_srcs
 		#${cltcdir}/common.c
 )
 
+# ---- stack-clash protection detection (must precede Zig/C3 custom commands) ----
+include(CheckCCompilerFlag)
+set(CRN_STACK_CLASH OFF)
+if(CMAKE_C_COMPILER_ID STREQUAL "GNU"
+   AND CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 8
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|i[3-6]86|aarch64|arm64")
+  check_c_compiler_flag("-fstack-clash-protection" CRN_SCP_OK)
+  if(CRN_SCP_OK)
+    set(CRN_STACK_CLASH ON)
+  endif()
+elseif(CMAKE_C_COMPILER_ID MATCHES "Clang")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|i[3-6]86"
+     AND CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 11)
+    check_c_compiler_flag("-fstack-clash-protection" CRN_SCP_OK)
+    if(CRN_SCP_OK)
+      set(CRN_STACK_CLASH ON)
+    endif()
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64"
+     AND CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 18)
+    check_c_compiler_flag("-fstack-clash-protection" CRN_SCP_OK)
+    if(CRN_SCP_OK)
+      set(CRN_STACK_CLASH ON)
+    endif()
+  endif()
+endif()
+
 # ---- Zig sources with C ABI (compiled into libcrn) ----
 #   corona-c/zigsrc/corona_zig.zig exports crn_zig_* functions (see
 #   corona-c/zigsrc/corona_zig.h). Built as a single PIC object so the same
@@ -122,10 +148,20 @@ if(APPLE)
   set(ZIG_TARGET_FLAGS "-target;${ZIG_ARCH}-macos.${CMAKE_OSX_DEPLOYMENT_TARGET}")
 endif()
 
+# Zig 没有 -fstack-clash-protection；-fstack-check 是等价探测。
+# 仅 x86_64 支持（aarch64 会报 "target does not support stack checking"）；
+# macOS 会引入未定义的 ___zig_probe_stack，均保持 -fno-stack-check。
+set(ZIG_STACK_FLAGS "-fno-stack-check")
+if(CRN_STACK_CLASH AND NOT APPLE
+   AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
+  set(ZIG_STACK_FLAGS "-fstack-check")
+endif()
+message(STATUS "corona: zig stack flags: ${ZIG_STACK_FLAGS}")
+
 if(ZIG_EXECUTABLE)
   add_custom_command(
     OUTPUT  ${ZIG_DEMO_OBJ}
-    COMMAND ${ZIG_EXECUTABLE} build-obj -fPIC -O Debug -lc -fno-stack-check
+    COMMAND ${ZIG_EXECUTABLE} build-obj -fPIC -O Debug -lc ${ZIG_STACK_FLAGS}
             ${ZIG_TARGET_FLAGS}
             -femit-bin=${ZIG_DEMO_OBJ}
             ${ZIG_DEMO_SRC}
@@ -146,6 +182,12 @@ endif()
 #   all three implementations can be linked together. Built as a PIC static
 #   library; if c3c is unavailable, the C-only build still works (warning only).
 find_program(C3_EXECUTABLE c3c)
+# C3 的等价开关：--stack-probe=inline（逐页写探测），粒度对齐 4K guard。
+set(C3_STACK_FLAGS "")
+if(CRN_STACK_CLASH)
+  set(C3_STACK_FLAGS "--stack-probe=inline" "--stack-probe-size" "4096")
+endif()
+message(STATUS "corona: c3 stack flags: ${C3_STACK_FLAGS}")
 set(C3_DEMO_SRC ${mydir}/corona-c/c3src/corona_c3.c3)
 set(C3_DEMO_LIBNAME crn_c3_demo)
 set(C3_DEMO_LIB ${CMAKE_CURRENT_BINARY_DIR}/${C3_DEMO_LIBNAME}.a)
@@ -155,6 +197,7 @@ if(C3_EXECUTABLE)
   add_custom_command(
     OUTPUT  ${C3_DEMO_LIB}
     COMMAND ${C3_EXECUTABLE} static-lib --reloc=pic
+            ${C3_STACK_FLAGS}
             -o ${CMAKE_CURRENT_BINARY_DIR}/${C3_DEMO_LIBNAME}
             ${C3_DEMO_SRC}
     DEPENDS ${C3_DEMO_SRC}
@@ -220,6 +263,13 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ggdb3 -fno-omit-frame-pointer") # stack cor
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fstack-protector -fstack-protector-all")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fstack-protector-strong")
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -DGC_THREADS")
+# ---- stack-clash protection: append C flag (detection is above, before Zig/C3) ----
+if(CRN_STACK_CLASH)
+  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fstack-clash-protection")
+  message(STATUS "corona: -fstack-clash-protection enabled")
+else()
+  message(STATUS "corona: -fstack-clash-protection unavailable/skipped")
+endif()
 # set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fstack-usage") # no macos
 #set(CMAKE_CXX_FLAGS "${CMAKE_C_FLAGS} -fstack-usage")
 #set(CMAKE_CXX_FLAGS "${CMAKE_C_FLAGS} -nostdlib -fno-rtti -fno-exceptions")

@@ -16,6 +16,9 @@
 #endif
 // #include <threads.h>
 #include <pthread.h>
+#if defined(_WIN32)
+# include <windows.h>
+#endif
 #include <yieldtypes.h>
 #include <corona_util.h>
 
@@ -24,6 +27,39 @@
 #include "iohook.h"
 #include "rxilog.h"
 #include "atomic.h"
+
+/////////// page size
+static size_t crn_pg_ = 0; // init 前不写，init 后只读
+
+static size_t crn_pagesize_detect(void) {
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    return (size_t)si.dwPageSize;
+#else
+    long v = -1;
+# if defined(_SC_PAGESIZE)
+    v = sysconf(_SC_PAGESIZE);
+# elif defined(_SC_PAGE_SIZE)
+    v = sysconf(_SC_PAGE_SIZE);
+# endif
+    if (v <= 0) {
+        // 精简 libc 可能没有 _SC_PAGESIZE；getpagesize() 是 POSIX 兜底
+        v = getpagesize();
+    }
+    return v > 0 ? (size_t)v : (size_t)4096;
+#endif
+}
+
+void crn_pagesize_init(void) {
+    crn_pg_ = crn_pagesize_detect();
+}
+
+size_t crn_pagesize(void) {
+    if (crn_pg_ != 0) { return crn_pg_; }
+    // init 之前的兜底：只探测、不缓存，避免多线程首次调用竞争
+    return crn_pagesize_detect();
+}
 
 /////////// stack utils
 #define NUM_DEADBEEF 0xDEADBEEF
