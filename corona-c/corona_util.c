@@ -27,6 +27,26 @@
 #include "iohook.h"
 #include "rxilog.h"
 #include "atomic.h"
+#include <gc/gc.h>
+
+/////////// fault mask
+#if !defined(_WIN32)
+void crn_fault_mask_add(sigset_t* set) {
+    int sus = GC_get_suspend_signal();
+    int rst = GC_get_thr_restart_signal();
+    if (sus > 0) sigaddset(set, sus);
+    if (rst > 0 && rst != sus) sigaddset(set, rst);
+}
+void crn_gc_restart_onstack(void) {
+    int sig = GC_get_thr_restart_signal();
+    if (sig <= 0) return;
+    struct sigaction sa;
+    if (sigaction(sig, NULL, &sa) != 0) return;
+    if (sa.sa_flags & SA_ONSTACK) return;
+    sa.sa_flags |= SA_ONSTACK;
+    (void)sigaction(sig, &sa, 0);
+}
+#endif
 
 /////////// page size
 static size_t crn_pg_ = 0; // init 前不写，init 后只读

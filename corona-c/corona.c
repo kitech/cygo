@@ -45,6 +45,9 @@ static void crn_fault_altstack_install(void);
 // 初始可用 16K；最大可用 2M；总 VA = MAX + 2 页
 #define CRN_INIT_STACK_SIZE (2048*1024)
 #define CRN_MAX_STACK_SIZE  (2*1024*1024)
+// 每次 grow 至少下移这么多：给 GC signal frame（~4KB）和
+// BDWGC GC_clear_stack（~16KB）留出余量。实际值按页向上取整。
+#define CRN_STACK_GROW_STEP (32*1024)
 // 64K, stack overflow altstk（SIGSTKSZ 在部分 libc 非编译期常量）
 static __thread char crn_sigso_altstack[64*1024];
 
@@ -212,8 +215,16 @@ static int crn_stack_try_grow(fiber* gr, void* fault_addr) {
 
     if (a < lo || a >= top) return 0;   // handle/越界
     if (a >= g + P) return 0;           // 不在 reserve/guard
-    uintptr_t newg = (a / P) * P - P;
-    if (newg < lo) return 0;            // reserve 用完
+    // 一次多提交一段：新 guard 与当前 SP 之间留足空间，保证内核给 GC
+    // suspend/restart 建 signal frame（~4KB）以及 BDWGC GC_clear_stack
+    // 向下清 ~16KB 时不会再次踩进 guard。只提交 1 页会在 guard 附近
+    // 建 frame 失败，内核 force_sig(SIGSEGV, SI_KERNEL, addr=0)。
+    uintptr_t pg = (a / P) * P;
+    // 32K 在 4K/16K 页上天然对齐；其他页大小按页向上取整兜底。
+    size_t step = ((CRN_STACK_GROW_STEP + P - 1) / P) * P;
+    uintptr_t newg = (pg > lo + step) ? pg - step : lo;
+    if (newg < lo) newg = lo;
+    if (newg >= g) return 0;            // reserve 用完，真溢出
     if (mprotect((void*)(newg + P), (size_t)(g - newg),
                  PROT_READ|PROT_WRITE) != 0) return 0;
     gr->guard_off = newg - base;
@@ -250,7 +261,9 @@ static int crn_stack_try_shrink(fiber* gr, int used) {
 
     size_t target = committed / 2;
     if (target < CRN_INIT_STACK_SIZE) target = CRN_INIT_STACK_SIZE;
-    size_t need = (size_t)used + P*2;
+    // 与 grow 保持同样的安全余量：新 guard 上方至少留 32K，
+    // 覆盖 yield 后保存上下文、GC_clear_stack 和 signal frame。
+    size_t need = (size_t)used + CRN_STACK_GROW_STEP;
     if (target < need) target = need;
     target = ((target + P - 1) / P) * P;
     if (target >= committed) return 0;
@@ -268,7 +281,9 @@ static int crn_stack_try_shrink(fiber* gr, int used) {
     if (mprotect((void*)g, (size_t)(newg + P - g), PROT_NONE) != 0) return 0;
 
     gr->guard_off = newg - base;
-    atomic_setint((int*)&gr->used_stksz, used);
+    // 记录新的可用区大小（而非当前用量）：yield 返回后协程保存上下文会用到
+    // 更深的栈帧，GC 若按 used 只扫一段会漏根；扫满保留区是安全的。
+    atomic_setint((int*)&gr->used_stksz, (int)target);
     atomic_addint(&gr->stack_shrink_count, 1);
 
     linfo("crn stack shrink: grid=%d mcid=%d guard=%p->%p committed=%zu->%zu used=%d max=%d size=%zu page=%zu shrink=%d\n",
@@ -868,6 +883,14 @@ static void crn_machine_fault_setup(machine* mc) {
     int rv = thread_getstack(pthread_self(), &stackaddr, &stacksize); assert(rv==0);
     ldebug("mc %d stk, gchi1 %p, top1 %lu, top2 %p, size=%lu\n", mc->id, mc->stksb.mem_base, mc->stksb.mem_base-stackaddr, stackaddr, stacksize);
 
+#if !defined(_WIN32)
+    // 告知 GC 本线程的 altstack。线程若停在 altstack 上，GC 只扫
+    // [altstack, altstack+size)；否则会把 [altstack_sp, fiber_top) 当栈扫。
+    // 正常在 fiber 栈上被挂起时仍走默认扫描，不受影响。
+    GC_register_altstack(stackaddr, stacksize,
+                         crn_sigso_altstack, sizeof(crn_sigso_altstack));
+#endif
+
     if (!nr->rtsets->use_libsigsegv) return ;
     void* ticket = sigsegv_register(&gnr__->sigdpt, stackaddr, stacksize, crn_machine_fault_handler, mc);
     assert(ticket!=0);
@@ -1104,6 +1127,10 @@ static void crn_fault_detect_init(void) {
     sa.sa_sigaction = crn_fault_detect_handler;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
+#if !defined(_WIN32)
+    // 只屏蔽 GC suspend/restart；不要屏蔽 SIGSEGV/SIGBUS
+    crn_fault_mask_add(&sa.sa_mask);
+#endif
     sigaction(SIGSEGV, &sa, &crn_old_segv_sa);
 #ifdef SIGBUS
     sigaction(SIGBUS, &sa, &crn_old_bus_sa);
@@ -1662,6 +1689,8 @@ static int crn_fiber_mark_curstk_used(fiber* gr) {
                   gr->id, gr->mcid, used_stksz, usable, gr->stack.ssze);
         }
     }
+    // shrink 后 committed 可能降到 ~12K；若随后 GC_clear_stack 需要更深，
+    // guard fault 会由 crn_stack_try_grow 以 >=32K 的步长补足余量。
     crn_stack_try_shrink(gr, used_stksz);
     return used_stksz;
 }
@@ -1896,13 +1925,22 @@ void crn_gc_push_other_roots1(void) {
         TableEntry *entry = nilptr;
         while (hashtable_iter_next(&htiter, &entry) != CC_ITER_END) {
             fiber* gr = entry->value;
-            if (gr == mc->curgr) continue; // running fiber 已由 setbottom + 默认栈扫描覆盖
+            // 正在执行的 fiber 交给默认栈扫描：它可能正在 yield 路径上
+            // grow/shrink，这里显式 push 会与 mprotect 竞争，扫到 guard。
+            if (gr == mc->curgr) continue;
             // GC thread reads a fiber-side written field: use atomic read
             // to avoid the (benign) data race UB; read once and reuse
             int grstate = atomic_getint((int*)&gr->state);
             executing_cnt += grstate == executing ? 1 : 0;
 
             int used = atomic_getint((int*)&gr->used_stksz);
+            // shrink 会把 committed 调小；used_stksz 可能仍是 shrink 前的
+            // 较大值。扫描起点不能低于当前 guard，否则 GC_push_all_eager
+            // 会读到 PROT_NONE 的 guard/reserve。
+            size_t committed = (gr->stksz > gr->guard_off + gr->guardsize)
+                             ? gr->stksz - gr->guard_off - gr->guardsize : 0;
+            if (used <= 0) used = (int)committed;
+            if (used > (int)committed) used = (int)committed;
             if (used <= 0) continue;
             if (used > (int)gr->stack.ssze) used = (int)gr->stack.ssze;
 
@@ -2550,6 +2588,10 @@ void crn_init_intern() {
     // signal(SIGPWR, crn_ignore_signal);
     // fiber guard page 溢出检测；必须在 machine 线程创建前安装
     if (!rtsets->use_libsigsegv) { crn_fault_detect_init(); }
+#if !defined(_WIN32)
+    // guard page 附近建不了 signal frame，GC restart 改走备用栈
+    crn_gc_restart_onstack();
+#endif
     netpoller_use_threads();
 }
 

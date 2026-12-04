@@ -6,6 +6,19 @@
 #include <unistd.h>
 #include <pthread.h>
 
+#if defined(_WIN32)
+/* no signal mask on Windows */
+#else
+# include <signal.h>
+/* 把 GC suspend/restart 信号加入 sa_mask（不屏蔽 SIGSEGV/SIGBUS）。 */
+void crn_fault_mask_add(sigset_t* set);
+/* 给 GC restart 信号加 SA_ONSTACK：SP 落在 guard page 附近时内核无法在
+ * 原栈建 signal frame，会 force_sig(SIGSEGV, SI_KERNEL, addr=0)；改由备用栈
+ * 建 frame。不能给 suspend 加：BDWGC 会把停在 altstack 的线程只扫 altstack，
+ * 漏掉真实栈的根。 */
+void crn_gc_restart_onstack(void);
+#endif
+
 #ifdef __APPLE__
 extern int pthread_setname_np(const char*);
 extern int pthread_getname_np(pthread_t, char *, size_t);
