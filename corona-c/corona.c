@@ -39,13 +39,15 @@
 // 正常上下文调用它缓存栈边界，避免 GC 停世界的回调里再调用
 // pthread_getattr_np（原因见 gcsp_corrector.c 的注释）。
 static void crn_sp_cache_self();
+static void crn_fault_detect_init(void);
+static void crn_fault_altstack_install(void);
 
 #define dftstksz (128*1024)
 // const int dftstksz = 128*1024;
 const int dftstkusz = dftstksz/8; // unit size by sizeof(void*)
 const int vastkusz = 2*1024*1024; // mmap/VirtualAlloc stack size
-// 16-64k, stack overflow altstk
-static __thread char crn_sigso_altstack[SIGSTKSZ];
+// 64K, stack overflow altstk（SIGSTKSZ 在部分 libc 非编译期常量）
+static __thread char crn_sigso_altstack[64*1024];
 
 typedef struct yieldinfo {
     bool seted;
@@ -331,7 +333,7 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     gr->stkmid = (void*)((uintptr_t)stkptr + stksz/2 - 2048);
     memset(gr->stkmid, 123, 4096);
 
-    rv = mprotect((char*)stkptr + guardsize, guardsize, PROT_READ);
+    rv = mprotect((char*)stkptr + guardsize, guardsize, PROT_NONE);
     if(rv != 0) { lerror("rv=%d, errno=%d, errstr=%s\n", rv, errno, strerror(errno)); }
     assert(rv == 0);
     // ucontext 栈从 sptr+stksz 向下生长；libgc stack_end 是栈顶高地址(+1)
@@ -369,6 +371,10 @@ static void crn_fiber_checkstk(fiber* gr) {
     assert(changed == -1);
 }
 void crn_fiber_destroy(fiber* gr) {
+    // guard 是 PROT_NONE；先临时放开读，供 canary 检查
+    int rv0 = mprotect((char*)gr->stkptr + gr->guardsize, gr->guardsize, PROT_READ);
+    assert(rv0 == 0);
+
     crn_fiber_checkstk(gr);
     crn_set_finalizer(gr, nilptr);
     int state = crn_fiber_getstate(gr);
@@ -778,6 +784,9 @@ static int crn_machine_fault_handler(void* fault_address, void* user_arg) {
 static void crn_machine_fault_setup(machine* mc) {
     corona* nr = gnr__;
 
+    // SA_ONSTACK SIGSEGV 需要每线程独立备用栈
+    if (!nr->rtsets->use_libsigsegv) { crn_fault_altstack_install(); }
+
     void* stackaddr = 0; size_t stacksize = 0;
     int rv = thread_getstack(pthread_self(), &stackaddr, &stacksize); assert(rv==0);
     ldebug("mc %d stk, gchi1 %p, top1 %lu, top2 %p, size=%lu\n", mc->id, mc->stksb.mem_base, mc->stksb.mem_base-stackaddr, stackaddr, stacksize);
@@ -947,6 +956,88 @@ void crn_clear_signal_interrupt(void) {
 static __thread int gcurmcid__ = 0; // thread local
 static __thread int gcurgrid__ = 0; // thread local
 static __thread machine* gcurmcobj = 0; // thread local
+
+// ---- fiber guard page overflow detection ----
+static __thread int crn_in_fault_handler = 0;
+static struct sigaction crn_old_segv_sa;
+#ifdef SIGBUS
+static struct sigaction crn_old_bus_sa;
+#endif
+static int crn_fault_detect_installed = 0;
+
+static void crn_fault_chain(int sig, siginfo_t* si, void* uctx,
+                            struct sigaction* old) {
+    if ((old->sa_flags & SA_SIGINFO) && old->sa_sigaction != 0) {
+        old->sa_sigaction(sig, si, uctx);
+        return;
+    }
+    if (!(old->sa_flags & SA_SIGINFO) &&
+        old->sa_handler != SIG_DFL && old->sa_handler != SIG_IGN) {
+        old->sa_handler(sig);
+        return;
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    sigaction(sig, &dfl, 0);
+    raise(sig);
+    _exit(72);
+}
+
+static void crn_fault_detect_handler(int sig, siginfo_t* si, void* uctx) {
+    if (crn_in_fault_handler) { _exit(71); }
+    crn_in_fault_handler = 1;
+
+    fiber* gr = (gcurmcobj != nilptr) ? gcurmcobj->curgr : nilptr;
+    void* addr = si ? si->si_addr : nilptr;
+
+    if (gr != nilptr && addr != nilptr &&
+        addr >= (void*)gr->stkptr &&
+        addr < (void*)((char*)gr->stkptr + gr->stksz)) {
+        long used = (long)((char*)gr->stkptr + gr->stksz - (char*)addr);
+        char buf[192];
+        int n = snprintf(buf, sizeof(buf),
+            "crn stack overflow: grid=%d mcid=%d addr=%p used=%ld size=%zu\n",
+            gr->id, gr->mcid, addr, used, gr->stksz);
+        if (n > 0) {
+            size_t len = (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf)-1);
+            (void)!write(STDERR_FILENO, buf, len);
+        }
+        _exit(70);
+    }
+
+#ifdef SIGBUS
+    struct sigaction* old = (sig == SIGBUS) ? &crn_old_bus_sa : &crn_old_segv_sa;
+#else
+    struct sigaction* old = &crn_old_segv_sa;
+#endif
+    crn_fault_chain(sig, si, uctx, old);
+}
+
+static void crn_fault_detect_init(void) {
+    if (crn_fault_detect_installed) return;
+    crn_fault_detect_installed = 1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = crn_fault_detect_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &crn_old_segv_sa);
+#ifdef SIGBUS
+    sigaction(SIGBUS, &sa, &crn_old_bus_sa);
+#endif
+}
+
+static void crn_fault_altstack_install(void) {
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    // 与 libsigsegv 的 stackoverflow handler 互斥使用（按 use_libsigsegv 分支）
+    ss.ss_sp = crn_sigso_altstack;
+    ss.ss_size = sizeof(crn_sigso_altstack);
+    ss.ss_flags = 0;
+    sigaltstack(&ss, 0);
+}
 
 int __attribute__((no_instrument_function))
 crn_goid() { return gcurgrid__; }
@@ -1478,7 +1569,14 @@ static int crn_fiber_mark_curstk_used(fiber* gr) {
     used_stksz -= sizeof(int)*2;
     // lverb("curstk inuse grid=%d mcid=%d stksz=%d\n", gr->id, gr->mcid, used_stksz);
     if (used_stksz > gr->used_stksz) {
+        int oldused = gr->used_stksz;
         gr->used_stksz = used_stksz;
+        int usable = (int)gr->stack.ssze - (int)gr->guardsize*2;
+        int limit = usable * 3 / 4;
+        if (oldused < limit && used_stksz >= limit) {
+            lwarn("stack high grid=%d mcid=%d used=%d usable=%d size=%zu\n",
+                  gr->id, gr->mcid, used_stksz, usable, gr->stack.ssze);
+        }
     }
     return used_stksz;
 }
@@ -2365,6 +2463,8 @@ void crn_init_intern() {
     // signal(SIGPIPE, SIG_IGN);
     signal(SIGPIPE, crn_ignore_signal);
     // signal(SIGPWR, crn_ignore_signal);
+    // fiber guard page 溢出检测；必须在 machine 线程创建前安装
+    if (!rtsets->use_libsigsegv) { crn_fault_detect_init(); }
     netpoller_use_threads();
 }
 
