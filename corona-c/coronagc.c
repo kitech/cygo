@@ -253,7 +253,11 @@ void crn_set_finalizer(void* ptr, void(*ufin)(void* ptr)) {
 void crn_gc_set_nprocs(int n) {
     char strn[32] = {0};
     snprintf(strn, sizeof(strn)-1, "%d", n);
+#if defined(_WIN32)
+    _putenv_s("GC_NPROCS", strn);
+#else
     setenv("GC_NPROCS", strn, false);
+#endif
     // bdwgc default is NCPU-1
 }
 

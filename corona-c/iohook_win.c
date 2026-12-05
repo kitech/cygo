@@ -15,3 +15,7 @@ pcond_broadcast_t pcond_broadcast_f = pthread_cond_broadcast;
 void initHook(void) {
     /* 幂等：futex.c 懒初始化时会调用；指针已是静态初值，这里无需动作。 */
 }
+
+/* W1 Windows 没有 LD_PRELOAD 式 hook，被 hook 的函数数为 0。 */
+int g_hooked_fncnt = 0;
+int crn_hooked_fncnt(void) { return g_hooked_fncnt; }

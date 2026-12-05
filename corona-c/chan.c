@@ -26,7 +26,7 @@
 #include "szqueue.h"
 #include "coronapriv.h"
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__MINGW32__)
 #include <windows.h>
 #define CLOCK_REALTIME 0
 static int clock_gettime (int __attribute__((__unused__)) clockid, struct timespec *tp) {

@@ -106,6 +106,10 @@ const test_names: []const []const u8 = &.{
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .Debug });
+    if (target.result.os.tag == .windows) {
+        buildWindows(b, target, optimize);
+        return;
+    }
     const backend = b.option([]const u8, "netpoller", "netpoller backend: libevent|epoll") orelse "libevent";
     const cdebug = b.option(bool, "cdebug", "emit -g and stack protector for C sources (default off: compile speed)") orelse false;
     const is_android = target.result.abi == .android;
@@ -317,6 +321,97 @@ pub fn build(b: *std.Build) void {
         const st = b.step("bdwgc-zig", "Compile bdwgc-zig bindings only (not referenced)");
         st.dependOn(&probe.step);
     }
+}
+
+fn makeWindowsCflags(b: *std.Build) []const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    list.appendSlice(b.allocator, &.{
+        "-std=c11",
+        "-D_GNU_SOURCE",
+        "-DNRDEBUG",
+        "-DCORO_STACKALLOC",
+        "-DHAVE_SETJMP_H",
+        "-DGC_THREADS",
+        "-DLOG_USE_COLOR",
+        // Windows 无 ucontext：走 libco 后端
+        "-DCORO_LIBCO89",
+        "-DLIBCO_MP",
+        "-Dthread_local=__thread",
+        "-O0",
+        "-fno-omit-frame-pointer",
+    }) catch @panic("OOM");
+    return list.toOwnedSlice(b.allocator) catch @panic("OOM");
+}
+
+// Windows 原生 W1：只构建 libcrn + winprobe。
+// libevent / bdwgc 由 vcpkg 的 mingw 前缀提供（x64/x86 各一份）。
+fn buildWindows(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
+    const cflags = makeWindowsCflags(b);
+
+    const vcpkg_prefix = switch (target.result.cpu.arch) {
+        .x86_64 => "/opt/vcpkg/installed/x64-mingw-dynamic-release",
+        .x86 => "/opt/vcpkg/installed/x86-mingw-dynamic-release",
+        else => @panic("unsupported CPU arch for windows build"),
+    };
+
+    const crn = b.addLibrary(.{
+        .name = "crn",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+
+    // Windows W1 源集：POSIX iohook 与 epoll 后端剔除；
+    // iohook 用 iohook_win.c 替身，netpoller 用 libevent 后端。
+    const win_srcs: []const []const u8 = &.{
+        "coro.c", "corowp.c", "futex.c", "corona_util.c", "rxilog.c",
+        "atomic.c", "datstu.c", "szqueue.c", "chan.c", "hchan.c",
+        "hselect.c", "coronagc.c", "corona.c",
+        "iohook_win.c", "netpoller_event.c",
+    };
+    for (win_srcs) |f| {
+        crn.root_module.addCSourceFile(.{ .file = b.path(f), .flags = cflags });
+    }
+    crn.root_module.addCSourceFile(.{ .file = b.path("../3rdparty/libco/libco.c"), .flags = cflags });
+    crn.root_module.addCSourceFile(.{ .file = b.path("../3rdparty/cltc/collect_cds.c"), .flags = cflags });
+    // rxilog.c 引用 ctypeid_tostr，定义在 src/creflect.c
+    crn.root_module.addCSourceFile(.{ .file = b.path("../src/creflect.c"), .flags = cflags });
+
+    crn.root_module.addIncludePath(b.path("."));
+    crn.root_module.addIncludePath(b.path("../src"));
+    crn.root_module.addIncludePath(b.path("../include"));
+    crn.root_module.addIncludePath(b.path("../3rdparty/cltc"));
+    crn.root_module.addIncludePath(b.path("../3rdparty/cltc/src"));
+    crn.root_module.addIncludePath(b.path("../3rdparty/cltc/src/include"));
+    crn.root_module.addIncludePath(b.path("../3rdparty"));
+    crn.root_module.addIncludePath(b.path("../3rdparty/libco"));
+    crn.root_module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ vcpkg_prefix, "include" }) });
+
+    const probe = b.addExecutable(.{
+        .name = "winprobe",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("winprobe.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    probe.root_module.linkLibrary(crn);
+    const vcpkg_lib = b.pathJoin(&.{ vcpkg_prefix, "lib" });
+    // zig 的 linkSystemLibrary 不认 mingw 的 lib<name>.dll.a 命名，
+    // 直接把 vcpkg 的导入库作为对象输入交给链接器。
+    for ([_][]const u8{ "libgc.dll.a", "libevent_core.dll.a", "libevent_extra.dll.a" }) |f| {
+        probe.root_module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ vcpkg_lib, f }) });
+    }
+    probe.root_module.linkSystemLibrary("pthread", .{});
+    probe.root_module.linkSystemLibrary("ws2_32", .{});      // WSAStartup
+
+    const probe_install = b.addInstallArtifact(probe, .{});
+    const winprobe_step = b.step("winprobe", "Build the Windows stack grow/shrink/GC/overflow probe");
+    winprobe_step.dependOn(&probe_install.step);
 }
 
 fn addCrnSources(

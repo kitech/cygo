@@ -12,7 +12,9 @@
 #include <stdbool.h>
 #include <stdalign.h>
 #include <errno.h>
+#if !defined(_WIN32)
 #include <sys/socket.h>
+#endif
 
 #include <pthread.h>
 #include <gc.h> // must put after <pthread.h>
