@@ -115,6 +115,18 @@ int crn_valloc_commit(void* addr, size_t len) {
 int crn_valloc_decommit(void* addr, size_t len) {
     return VirtualFree(addr, len, MEM_DECOMMIT) ? 0 : -1;
 }
+int crn_valloc_guard(void* addr, size_t len) {
+    void* p = VirtualAlloc(addr, len, MEM_COMMIT, PAGE_READWRITE);
+    if (p == NULL) return -1;
+    DWORD old = 0;
+    if (!VirtualProtect(addr, len, PAGE_READWRITE | PAGE_GUARD, &old)) return -1;
+    return 0;
+}
+int crn_valloc_unguard(void* addr, size_t len) {
+    DWORD old = 0;
+    if (!VirtualProtect(addr, len, PAGE_READWRITE, &old)) return -1;
+    return 0;
+}
 void crn_valloc_release(void* addr, size_t size) {
     (void)size;
     VirtualFree(addr, 0, MEM_RELEASE);

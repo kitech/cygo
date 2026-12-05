@@ -233,6 +233,13 @@ void* crn_valloc_reserve(size_t size);
 int   crn_valloc_commit(void* addr, size_t len);
 int   crn_valloc_decommit(void* addr, size_t len);
 void  crn_valloc_release(void* addr, size_t size);
+#if defined(_WIN32)
+/* PAGE_GUARD 形式的 guard/unguard：guard 页保持“已提交”，访问时由系统
+ * 清除 guard 并使其可访问，从而让异常分发/VEH 始终有合法栈
+ * （对应 Linux 的 sigaltstack 语义）。 */
+int   crn_valloc_guard(void* addr, size_t len);
+int   crn_valloc_unguard(void* addr, size_t len);
+#endif
 
 /* 无分配、可在信号/VEH/GC 停世界路径使用的 stderr 写入。 */
 void crn_write_stderr(const void* buf, size_t len);

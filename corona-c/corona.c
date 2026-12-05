@@ -56,6 +56,11 @@ static void crn_fault_altstack_install(void);
 // 每次 grow 至少下移这么多：给 GC signal frame（~4KB）和
 // BDWGC GC_clear_stack（~16KB）留出余量。实际值按页向上取整。
 #define CRN_STACK_GROW_STEP (32*1024)
+#if defined(_WIN32)
+// guard 下方保持已提交的 runway，供异常分发 + VEH 使用
+// （Linux 用 sigaltstack；Windows 没有 per-fiber altstack）。
+#define CRN_WIN_RUNWAY (64*1024)
+#endif
 #if !defined(_WIN32)
 // 64K, stack overflow altstk（SIGSTKSZ 在部分 libc 非编译期常量）
 static __thread char crn_sigso_altstack[64*1024];
@@ -233,6 +238,9 @@ static int crn_stack_try_grow(fiber* gr, void* fault_addr) {
     uintptr_t a = (uintptr_t)fault_addr;
 
     if (a < lo || a >= top) return 0;   // handle/越界
+#if defined(_WIN32)
+    if (a < g) return 0;                // 已越过 runway，真溢出
+#endif
     if (a >= g + P) return 0;           // 不在 reserve/guard
     // 一次多提交一段：新 guard 与当前 SP 之间留足空间，保证内核给 GC
     // suspend/restart 建 signal frame（~4KB）以及 BDWGC GC_clear_stack
@@ -241,10 +249,23 @@ static int crn_stack_try_grow(fiber* gr, void* fault_addr) {
     uintptr_t pg = (a / P) * P;
     // 32K 在 4K/16K 页上天然对齐；其他页大小按页向上取整兜底。
     size_t step = ((CRN_STACK_GROW_STEP + P - 1) / P) * P;
+#if defined(_WIN32)
+    uintptr_t min_g = lo + CRN_WIN_RUNWAY;
+    if (g <= min_g) return 0;          // runway 都放不下，真溢出
+    uintptr_t newg = (pg > min_g + step) ? pg - step : min_g;
+    if (newg < min_g) newg = min_g;
+    if (newg >= g) return 0;            // reserve 用完，真溢出
+    {
+        uintptr_t rlo = newg - CRN_WIN_RUNWAY;
+        if (crn_valloc_commit((void*)rlo, (size_t)(g + P - rlo)) != 0) return 0;
+        if (crn_valloc_guard((void*)newg, P) != 0) return 0;
+    }
+#else
     uintptr_t newg = (pg > lo + step) ? pg - step : lo;
     if (newg < lo) newg = lo;
     if (newg >= g) return 0;            // reserve 用完，真溢出
     if (crn_valloc_commit((void*)(newg + P), (size_t)(g - newg)) != 0) return 0;
+#endif
     gr->guard_off = newg - base;
     int used = (int)(top - (newg + P));
     atomic_setint((int*)&gr->used_stksz, used);
@@ -294,7 +315,19 @@ static int crn_stack_try_shrink(fiber* gr, int used) {
     uintptr_t newg = top - target - P;
     if (newg <= g) return 0;
 
+#if defined(_WIN32)
+    {
+        uintptr_t lo = base + P;
+        uintptr_t rlo = (newg > lo + CRN_WIN_RUNWAY) ? newg - CRN_WIN_RUNWAY : lo;
+        // 旧 guard 是 PAGE_GUARD，直接 MEM_DECOMMIT 可能失败；先清 guard
+        if (crn_valloc_unguard((void*)g, P) != 0) return 0;
+        if (rlo > g && crn_valloc_decommit((void*)g, (size_t)(rlo - g)) != 0) return 0;
+        if (rlo < newg && crn_valloc_commit((void*)rlo, (size_t)(newg - rlo)) != 0) return 0;
+        if (crn_valloc_guard((void*)newg, P) != 0) return 0;
+    }
+#else
     if (crn_valloc_decommit((void*)g, (size_t)(newg + P - g)) != 0) return 0;
+#endif
 
     gr->guard_off = newg - base;
     // 记录新的可用区大小（而非当前用量）：yield 返回后协程保存上下文会用到
@@ -471,6 +504,37 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     rv = crn_valloc_commit((char*)stkptr + guard_off + guardsize,
                            stksz - (guard_off + guardsize));
     assert(rv == 0);
+#if defined(_WIN32)
+    {
+        uintptr_t base = (uintptr_t)stkptr;
+        uintptr_t lo = base + guardsize;
+        uintptr_t g = base + guard_off;
+        uintptr_t rlo = (g > lo + CRN_WIN_RUNWAY) ? g - CRN_WIN_RUNWAY : lo;
+        if (g > rlo) {
+            rv = crn_valloc_commit((void*)rlo, (size_t)(g - rlo));
+            assert(rv == 0);
+        }
+        rv = crn_valloc_guard((void*)g, guardsize);
+        assert(rv == 0);
+    }
+#endif
+
+    /* 配置异常检测：初始可用区已顶到 MAX，guard 下方没有可增长空间，
+     * grow/shrink 都失效（深递归只会直接溢出）。提示一次，避免静默。 */
+    if (guard_off <= guardsize) {
+        static int crn_warned_no_room = 0;
+        if (!crn_warned_no_room) {
+            crn_warned_no_room = 1;
+            char wb[192];
+            int wn = snprintf(wb, sizeof(wb),
+                "crn stack warn: initial usable=%zu leaves no grow room (max=%d); "
+                "deeper recursion will overflow and shrink is disabled\n",
+                usable, CRN_MAX_STACK_SIZE);
+            if (wn > 0) {
+                crn_write_stderr(wb, (size_t)(wn < (int)sizeof(wb) ? wn : (int)sizeof(wb)-1));
+            }
+        }
+    }
 
     // MID = U/2（初始可用区中点）
     if (usable >= 8192) {
@@ -1118,7 +1182,8 @@ static void* crn_veh_handle = 0;
 // EXCEPTION_CONTINUE_EXECUTION 让原指令重试，真溢出则退出 70。
 static LONG WINAPI crn_veh_handler(EXCEPTION_POINTERS* ep) {
     if (ep == 0 || ep->ExceptionRecord == 0) return EXCEPTION_CONTINUE_SEARCH;
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION &&
+        ep->ExceptionRecord->ExceptionCode != STATUS_GUARD_PAGE_VIOLATION) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (crn_in_fault_handler) { ExitProcess(71); }
@@ -1360,7 +1425,10 @@ void* crn_procer_netpoller(void*arg) {
     gcurmcobj = mc;
     struct GC_stack_base stksb = {};
     GC_get_stack_base(&stksb);
-    // GC_register_my_thread(&stksb);
+#if defined(_WIN32)
+    /* winpthreads 线程不会被 BDWGC 自动注册；GC_get_my_stackbottom 要求已注册 */
+    GC_register_my_thread(&stksb);
+#endif
     mc->gchandle = GC_get_my_stackbottom(&mc->stksb);
     crn_sp_cache_self();
     ltrace("%d, %d\n", mc->id, crn_gettid());
@@ -1382,7 +1450,10 @@ static void* crn_procer1(void*arg) {
     gcurmcobj = mc;
     struct GC_stack_base stksb = {};
     GC_get_stack_base(&stksb);
-    // GC_register_my_thread(&stksb);
+#if defined(_WIN32)
+    /* 同上 */
+    GC_register_my_thread(&stksb);
+#endif
     mc->gchandle = GC_get_my_stackbottom(&mc->stksb);
     crn_sp_cache_self();
     // linfo("%d %d\n", mc->id, crn_gettid());
@@ -1691,7 +1762,10 @@ static void* crn_procerx(void*arg) {
     mc->tid = (int)crn_gettid();
     gcurmcobj = mc;
     GC_get_stack_base(&mc->stksb);
-    // GC_register_my_thread(&mc->stksb);
+#if defined(_WIN32)
+    /* 同上，用 mc->stksb */
+    GC_register_my_thread(&mc->stksb);
+#endif
     mc->gchandle = GC_get_my_stackbottom(&mc->stksb);
     crn_sp_cache_self();
     if (crn_thread_createcb != 0) {
