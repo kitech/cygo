@@ -24,9 +24,10 @@ pcond_wait_t pcond_wait_f = pthread_cond_wait;
 pcond_signal_t pcond_signal_f = pthread_cond_signal;
 pcond_broadcast_t pcond_broadcast_f = pthread_cond_broadcast;
 
-/* W1 的 initHook 保持为空：真实 hook 由 crn_win_hook_install() 显式安装，
- * 本次只接入编译，不接入主流程调用。 */
+/* 接入：initHook() 是各入口（winprobe boot / main2 / tests）统一的 hook
+ * 初始化点，Windows 下转调 crn_win_hook_install() 安装进程内 detour。 */
 void initHook(void) {
+    crn_win_hook_install();
 }
 
 int g_hooked_fncnt = 0;

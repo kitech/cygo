@@ -9,6 +9,7 @@
 //!             方向由 C 侧 stderr 的 "crn stack shrink" 日志佐证（runner grep），
 //!             本进程只校验恢复后 canary/栈仍可用（最终结果）
 //!   gc        park 的 fiber 栈上指针是唯一引用，GC_gcollect 后对象仍存活
+//!   echo      fiber 内用 POSIX 名字 socket/connect/accept/read/write/close 做回环 echo
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
 //!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
 //!
@@ -75,6 +76,25 @@ extern fn GC_malloc(n: usize) voidptr;
 extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 
+// ws2_32（echo 用例）：SOCKET 用 usize，x86/x64 通用
+extern "ws2_32" fn socket(af: c_int, typ: c_int, protocol: c_int) callconv(.winapi) usize;
+extern "ws2_32" fn bind(s: usize, name: *const SockAddrIn, namelen: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn listen(s: usize, backlog: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn getsockname(s: usize, name: *SockAddrIn, namelen: *c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn connect(s: usize, name: *const SockAddrIn, namelen: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn accept(s: usize, name: ?*SockAddrIn, namelen: ?*c_int) callconv(.winapi) usize;
+extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) c_int;
+
+// POSIX 名字：mingw 里 read/write/close 链接到 UCRT 的 _read/_write/_close，
+// 由 iohook_win.c 的进程内 hook 截获。
+extern "c" fn read(fd: c_int, buf: ?*anyopaque, count: c_uint) c_int;
+extern "c" fn write(fd: c_int, buf: ?*const anyopaque, count: c_uint) c_int;
+extern "c" fn close(fd: c_int) c_int;
+
+extern fn crn_win_hook_ready() c_int;
+extern fn crn_win_hook_errs() c_int;
+extern fn crn_win_hook_hits() c_long;
+
 // ===========================================================================
 // 常量 / 全局同步
 // ===========================================================================
@@ -93,8 +113,28 @@ const STATE_WAITING: c_int = 3;
 const E_RESULT: u32 = 1;
 const E_CANARY: u32 = 2;
 const E_GC: u32 = 3;
+const E_ECHO: u32 = 4;
 
 const SNAP_CAP: usize = 64;
+
+// echo 用例：winsock 常量 + sockaddr_in（Windows 16 字节）
+const AF_INET: c_int = 2;
+const SOCK_STREAM: c_int = 1;
+const IPPROTO_TCP: c_int = 6;
+const INVALID_SOCKET: usize = ~@as(usize, 0);
+
+const SockAddrIn = extern struct {
+    family: u16,
+    port: u16,
+    addr: u32,
+    zero: [8]u8,
+};
+
+const SA_LEN: c_int = @intCast(@sizeOf(SockAddrIn));
+
+fn sockToFd(s: usize) c_int {
+    return @bitCast(@as(u32, @truncate(s)));
+}
 
 var g_stage = std.atomic.Value(u32).init(STAGE_IDLE);
 var g_gc_done = std.atomic.Value(u32).init(0);
@@ -250,6 +290,50 @@ fn workerOverflow(_: voidptr) callconv(.c) void {
     g_stage.store(STAGE_DONE, .release);
 }
 
+fn workerEcho(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    const listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) { rc = E_ECHO; return; }
+    defer _ = closesocket(listener);
+
+    var sa: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    sa.family = @intCast(AF_INET);
+    sa.addr = 0x0100007F; // 127.0.0.1
+    if (bind(listener, &sa, SA_LEN) != 0) { rc = E_ECHO; return; }
+    if (listen(listener, 1) != 0) { rc = E_ECHO; return; }
+
+    var slen: c_int = SA_LEN;
+    if (getsockname(listener, &sa, &slen) != 0) { rc = E_ECHO; return; }
+
+    const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (client == INVALID_SOCKET) { rc = E_ECHO; return; }
+    defer _ = close(sockToFd(client));
+
+    if (connect(client, &sa, SA_LEN) != 0) { rc = E_ECHO; return; }
+
+    const accepted = accept(listener, null, null);
+    if (accepted == INVALID_SOCKET) { rc = E_ECHO; return; }
+    defer _ = close(sockToFd(accepted));
+
+    var out: [5]u8 = .{ 'h', 'e', 'l', 'l', 'o' };
+    if (write(sockToFd(client), @ptrCast(&out), 5) != 5) { rc = E_ECHO; return; }
+
+    var buf: [5]u8 = undefined;
+    var got: usize = 0;
+    while (got < 5) {
+        const p: *anyopaque = @ptrCast(&buf[got]);
+        const r = read(sockToFd(accepted), p, @intCast(5 - got));
+        if (r <= 0) { rc = E_ECHO; return; }
+        got += @intCast(r);
+    }
+    if (!std.mem.eql(u8, buf[0..], out[0..])) { rc = E_ECHO; return; }
+}
+
 // 收集器 fiber：在已注册 GC 的 fiber 线程上跑 stop-world GC。
 // want_noise!=null 时，GC 之后用同尺寸块覆盖可能被回收的 64B 槽位，
 // 若对象真的被回收，worker 的悬垂指针会读到 0x5A 而不是 0xA5。
@@ -367,6 +451,20 @@ fn caseGc() void {
     std.debug.print("WINPROBE gc: PASS (parked-fiber 根在 GC 后仍存活)\n", .{});
 }
 
+fn caseEcho() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    if (ready <= 0) die("未安装任何 hook (ready={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    _ = postWorker(workerEcho, 0);
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("echo worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("echo 校验失败 code={d}", .{st});
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE echo: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
 fn caseOverflow() noreturn {
     std.debug.print("WINPROBE overflow: 期望进程退出码 70\n", .{});
     _ = postWorker(workerOverflow, OVF_STK);
@@ -402,6 +500,8 @@ pub fn main() void {
         caseShrink();
     } else if (std.mem.eql(u8, name, "gc")) {
         caseGc();
+    } else if (std.mem.eql(u8, name, "echo")) {
+        caseEcho();
     } else if (std.mem.eql(u8, name, "overflow")) {
         caseOverflow();
     } else if (std.mem.eql(u8, name, "all")) {
@@ -411,7 +511,7 @@ pub fn main() void {
         std.debug.print("WINPROBE: grow/shrink/gc PASS；开始 overflow\n", .{});
         caseOverflow();
     } else {
-        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|overflow|all）", .{name});
+        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|overflow|all）", .{name});
     }
 
     std.debug.print("WINPROBE: PASS ({s})\n", .{name});
