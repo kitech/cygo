@@ -10,15 +10,23 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <sys/mman.h>
-#include <sys/ucontext.h>
+#if !defined(_WIN32)
+# include <sys/mman.h>
+#else
+# include <malloc.h>   // _aligned_malloc（libcmalloc 死分支也要能编译）
+#endif
+#if !defined(_WIN32)
+# include <sys/ucontext.h>
+#endif
 #include <unistd.h>
 #include <stdio.h>
 #include <assert.h>
 #include <string.h>
 #include <signal.h>
 #include <sched.h>
-#include <sigsegv.h>
+#if !defined(_WIN32)
+# include <sigsegv.h>
+#endif
 #include <fcntl.h>
 
 // #include <private/pthread_support.h>
@@ -42,14 +50,16 @@ static void crn_sp_cache_self();
 static void crn_fault_detect_init(void);
 static void crn_fault_altstack_install(void);
 
-// 初始可用 16K；最大可用 2M；总 VA = MAX + 2 页
+// 初始可用 8K；最大可用 2M；总 VA = MAX + 2 页
 #define CRN_INIT_STACK_SIZE (2048*1024)
 #define CRN_MAX_STACK_SIZE  (2*1024*1024)
 // 每次 grow 至少下移这么多：给 GC signal frame（~4KB）和
 // BDWGC GC_clear_stack（~16KB）留出余量。实际值按页向上取整。
 #define CRN_STACK_GROW_STEP (32*1024)
+#if !defined(_WIN32)
 // 64K, stack overflow altstk（SIGSTKSZ 在部分 libc 非编译期常量）
 static __thread char crn_sigso_altstack[64*1024];
+#endif
 
 typedef struct yieldinfo {
     bool seted;
@@ -103,7 +113,9 @@ typedef struct corona {
     coro_context coctx0;
     coro_context maincoctx;
 
+#if !defined(_WIN32)
     sigsegv_dispatcher sigdpt;
+#endif
     netpoller* np;
     rtsettings* rtsets;
     crn_inner_stats instats;
@@ -151,11 +163,13 @@ static int crn_nxtid(corona* nr) {
     assert(1==2);
 }
 
+#if !defined(_WIN32)
 static void crn_global_so_handler(int emergency, stackoverflow_context_t scp) {
     lerror("glob so: emergency %d, scp %p\n", emergency, scp);
     // 从 stack overflow handler 返回=恢复执行=原指令立即再溢出，只能终止
     _exit(70);
 }
+#endif
 
 static int is__stack_chk_fail = 0;
 // -fstack-protector __stack_chk_fail first catched
@@ -167,6 +181,7 @@ void __attribute__((noreturn)) __stack_chk_fail() {
     is__stack_chk_fail = 1;
     fiber* gr = crn_fiber_getcur();
     lerror("stack so: __stack_chk_fail %p grid %d mcid %d\n", pthread_self(), gr?gr->id:-1, gr?gr->mcid:-1);
+#if !defined(_WIN32)
     void* stklo = 0; size_t stksz = 0;
     thread_getstack(pthread_self(), &stklo, &stksz);
     ucontext_t ctx = {0};
@@ -174,10 +189,12 @@ void __attribute__((noreturn)) __stack_chk_fail() {
     ctx.uc_stack.ss_sp = stklo;
     sigaddset(&ctx.uc_sigmask, SIGABRT);
     // crn_global_so_handler(0, &ctx);    
+#endif
     assert(0);
     abort();
 }
 
+#if !defined(_WIN32)
 static int crn_global_fault_handler(void* fault_address, int serious) {
     lerror("glob fault: addr %p, serious %d, is__stack_chk_fail %d, thr %p\n", fault_address, serious, is__stack_chk_fail, pthread_self());
     corona* nr = gnr__;
@@ -201,6 +218,7 @@ static int crn_global_fault_handler(void* fault_address, int serious) {
     // 数第一参数是 continuation 函数指针，传 NULL 等于跳到地址 0。
     return rv;
 }
+#endif
 
 // Go Stack Design Proposal
 // * The current implementation supports stack shrinking (when less than 1/4 of the stack is used). I guess we can shrink stack with MADV_DONTNEED. * Stack
@@ -227,8 +245,7 @@ static int crn_stack_try_grow(fiber* gr, void* fault_addr) {
     uintptr_t newg = (pg > lo + step) ? pg - step : lo;
     if (newg < lo) newg = lo;
     if (newg >= g) return 0;            // reserve 用完，真溢出
-    if (mprotect((void*)(newg + P), (size_t)(g - newg),
-                 PROT_READ|PROT_WRITE) != 0) return 0;
+    if (crn_valloc_commit((void*)(newg + P), (size_t)(g - newg)) != 0) return 0;
     gr->guard_off = newg - base;
     int used = (int)(top - (newg + P));
     atomic_setint((int*)&gr->used_stksz, used);
@@ -243,7 +260,7 @@ static int crn_stack_try_grow(fiber* gr, void* fault_addr) {
         gr->stack_max_used_size, gr->stack_grow_count, gr->stack_shrink_count);
     if (n > 0) {
         size_t len = (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf)-1);
-        (void)!write(STDERR_FILENO, buf, len);
+        crn_write_stderr(buf, len);
     }
     return 1;
 }
@@ -278,12 +295,7 @@ static int crn_stack_try_shrink(fiber* gr, int used) {
     uintptr_t newg = top - target - P;
     if (newg <= g) return 0;
 
-#if defined(__APPLE__) && defined(MADV_FREE)
-    (void)madvise((void*)(g + P), (size_t)(newg - g), MADV_FREE);
-#elif defined(MADV_DONTNEED)
-    (void)madvise((void*)(g + P), (size_t)(newg - g), MADV_DONTNEED);
-#endif
-    if (mprotect((void*)g, (size_t)(newg + P - g), PROT_NONE) != 0) return 0;
+    if (crn_valloc_decommit((void*)g, (size_t)(newg + P - g)) != 0) return 0;
 
     gr->guard_off = newg - base;
     // 记录新的可用区大小（而非当前用量）：yield 返回后协程保存上下文会用到
@@ -301,7 +313,7 @@ static int crn_stack_try_shrink(fiber* gr, int used) {
         gr->stksz, P, gr->stack_shrink_count);
     if (n > 0) {
         size_t len = (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf)-1);
-        (void)!write(STDERR_FILENO, buf, len);
+        crn_write_stderr(buf, len);
     }
     return 1;
 }
@@ -318,6 +330,7 @@ static int crn_fiber_fault_handler(void* fault_address, void* user_arg) {
                                     gr->guardsize, 1);
     int rv = 0;
 
+#if !defined(_WIN32)
     if (0 && inprot) {
         void* savestk = malloc(gr->stksz);
         memcpy(savestk, gr->stkptr, gr->stksz);
@@ -348,6 +361,7 @@ static int crn_fiber_fault_handler(void* fault_address, void* user_arg) {
         gr->stksz = stksz;
         return 1;
     }
+#endif
 
     if (crn_stack_try_grow(gr, fault_address)) return 1;
     return 0;// todo return non zero for handler job done
@@ -360,9 +374,11 @@ static void crn_fiber_fault_setup(fiber* gr) {
     // assert(mc!=0);
 
     if (!nr->rtsets->use_libsigsegv) return ;
+#if !defined(_WIN32)
     void* ticket = sigsegv_register(&nr->sigdpt, gr->stkptr, gr->stksz, crn_fiber_fault_handler, gr);
     gr->sig_regi_ticket = ticket;
     assert(ticket!=0);
+#endif
 }
 
 // fiber internal API
@@ -423,15 +439,20 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     gr->guard_off = guard_off;
 
     if (libcmalloc) {
+#if defined(_WIN32)
+        stkptr = _aligned_malloc(stksz, guardsize);
+        assert(stkptr != 0);
+#else
         // stkptr = malloc(stksz);
         rv = posix_memalign(&stkptr, guardsize, stksz);
         assert(rv==0); assert(stkptr!=0);
         // rv = madvise(stkptr, guardsize, MADV_DONTNEED); assert(rv==0);
+#endif
     } else if (usemmap) {
         // size_t virtsize = 4*1024*1024;
 	// |MAP_STACK|MAP_GROWSDOWN seem's affect gc
-        stkptr = mmap(NULL, stksz, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
-        assert(stkptr!=MAP_FAILED);
+        stkptr = crn_valloc_reserve(stksz);
+        assert(stkptr!=nilptr);
         // rv = madvise(stkptr, guardsize, MADV_DONTNEED); assert(rv==0);
     }else{
         // corowp_stack_alloc(&gr->stack, stksz);
@@ -445,11 +466,11 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     gr->stack.sptr = (void*)stkptr; // no need jump guard page
     gr->stack.ssze = stksz;
 
-    /* [handle][reserve][guard][usable]：reserve/guard 由 mmap PROT_NONE 提供 */
-    rv = mprotect((char*)stkptr, guardsize, PROT_READ|PROT_WRITE);
+    /* [handle][reserve][guard][usable]：reserve/guard 由虚拟内存保留区提供 */
+    rv = crn_valloc_commit((char*)stkptr, guardsize);
     assert(rv == 0);
-    rv = mprotect((char*)stkptr + guard_off + guardsize,
-                  stksz - (guard_off + guardsize), PROT_READ|PROT_WRITE);
+    rv = crn_valloc_commit((char*)stkptr + guard_off + guardsize,
+                           stksz - (guard_off + guardsize));
     assert(rv == 0);
 
     // MID = U/2（初始可用区中点）
@@ -527,12 +548,20 @@ void crn_fiber_destroy(fiber* gr) {
         // todo
         corona* nr = gnr__;
 	if (nr->rtsets->use_libsigsegv) {
+#if !defined(_WIN32)
 	    assert(gr->sig_regi_ticket!=0);
 	    sigsegv_unregister(&nr->sigdpt, gr->sig_regi_ticket);
+#endif
 	}
 
-        if (gr->libcmalloc) { free(gr->stkptr); }
-        else if (gr->usemmap) {int rv = munmap(gr->stkptr, gr->stksz); assert(rv==0); }
+        if (gr->libcmalloc) {
+#if defined(_WIN32)
+            _aligned_free(gr->stkptr);
+#else
+            free(gr->stkptr);
+#endif
+        }
+        else if (gr->usemmap) { crn_valloc_release(gr->stkptr, gr->stksz); }
         else { crn_gc_free_uncollectable(gr->stkptr); }
         // free(gr->stack.sptr);
     }
@@ -882,6 +911,7 @@ void crn_fiber_suspend(fiber* gr) {
     }
 }
 
+#if !defined(_WIN32)
 static int crn_machine_fault_handler(void* fault_address, void* user_arg) {
     char thname[32] = {0}; size_t strsz = sizeof(thname)-1;
 #if defined(__ANDROID__) && __ANDROID_API__ < 26
@@ -892,6 +922,7 @@ static int crn_machine_fault_handler(void* fault_address, void* user_arg) {
     lerror("mch fault: addr %p, arg %p, thname %s\n", fault_address, user_arg, thname);
     return 0;
 }
+#endif
 static void crn_machine_fault_setup(machine* mc) {
     corona* nr = gnr__;
 
@@ -911,12 +942,14 @@ static void crn_machine_fault_setup(machine* mc) {
 #endif
 
     if (!nr->rtsets->use_libsigsegv) return ;
+#if !defined(_WIN32)
     void* ticket = sigsegv_register(&gnr__->sigdpt, stackaddr, stacksize, crn_machine_fault_handler, mc);
     assert(ticket!=0);
     mc->sig_regi_ticket = ticket;
 
     // must or some non-main thread cannot catch
     stackoverflow_install_handler(crn_global_so_handler, crn_sigso_altstack, sizeof(crn_sigso_altstack));
+#endif
 }
 
 // machine internal API
@@ -1078,11 +1111,49 @@ static __thread machine* gcurmcobj = 0; // thread local
 
 // ---- fiber guard page overflow detection ----
 static __thread int crn_in_fault_handler = 0;
+static int crn_fault_detect_installed = 0;
+
+#if defined(_WIN32)
+static void* crn_veh_handle = 0;
+// VEH 捕获访问未提交 guard/reserve 的异常；成功 grow 后返回
+// EXCEPTION_CONTINUE_EXECUTION 让原指令重试，真溢出则退出 70。
+static LONG WINAPI crn_veh_handler(EXCEPTION_POINTERS* ep) {
+    if (ep == 0 || ep->ExceptionRecord == 0) return EXCEPTION_CONTINUE_SEARCH;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (crn_in_fault_handler) { ExitProcess(71); }
+    crn_in_fault_handler = 1;
+
+    fiber* gr = (gcurmcobj != nilptr) ? gcurmcobj->curgr : nilptr;
+    void* addr = (void*)(uintptr_t)ep->ExceptionRecord->ExceptionInformation[1];
+
+    if (gr != nilptr && addr >= (void*)gr->stkptr &&
+        addr < (void*)((char*)gr->stkptr + gr->stksz)) {
+        if (crn_stack_try_grow(gr, addr)) {
+            crn_in_fault_handler = 0;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        long used = (long)((char*)gr->stkptr + gr->stksz - (char*)addr);
+        char buf[192];
+        int n = snprintf(buf, sizeof(buf),
+            "crn stack overflow: grid=%d mcid=%d addr=%p used=%ld size=%zu\n",
+            gr->id, gr->mcid, addr, used, gr->stksz);
+        if (n > 0) {
+            size_t len = (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf)-1);
+            crn_write_stderr(buf, len);
+        }
+        ExitProcess(70);
+    }
+
+    crn_in_fault_handler = 0;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#else
 static struct sigaction crn_old_segv_sa;
 #ifdef SIGBUS
 static struct sigaction crn_old_bus_sa;
 #endif
-static int crn_fault_detect_installed = 0;
 
 static void crn_fault_chain(int sig, siginfo_t* si, void* uctx,
                             struct sigaction* old) {
@@ -1137,26 +1208,34 @@ static void crn_fault_detect_handler(int sig, siginfo_t* si, void* uctx) {
 #endif
     crn_fault_chain(sig, si, uctx, old);
 }
+#endif
 
 static void crn_fault_detect_init(void) {
     if (crn_fault_detect_installed) return;
     crn_fault_detect_installed = 1;
+#if defined(_WIN32)
+    crn_veh_handle = AddVectoredExceptionHandler(1, crn_veh_handler);
+    assert(crn_veh_handle != 0);
+#else
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = crn_fault_detect_handler;
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
-#if !defined(_WIN32)
     // 只屏蔽 GC suspend/restart；不要屏蔽 SIGSEGV/SIGBUS
     crn_fault_mask_add(&sa.sa_mask);
-#endif
     sigaction(SIGSEGV, &sa, &crn_old_segv_sa);
 #ifdef SIGBUS
     sigaction(SIGBUS, &sa, &crn_old_bus_sa);
 #endif
+#endif
 }
 
 static void crn_fault_altstack_install(void) {
+#if defined(_WIN32)
+    // Windows 用 VEH，无 sigaltstack
+    return;
+#else
     stack_t ss;
     memset(&ss, 0, sizeof(ss));
     // 与 libsigsegv 的 stackoverflow handler 互斥使用（按 use_libsigsegv 分支）
@@ -1164,6 +1243,7 @@ static void crn_fault_altstack_install(void) {
     ss.ss_size = sizeof(crn_sigso_altstack);
     ss.ss_flags = 0;
     sigaltstack(&ss, 0);
+#endif
 }
 
 int __attribute__((no_instrument_function))
@@ -2309,7 +2389,7 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
         b[n++]=' '; b[n++]='c'; b[n++]='t'; b[n++]='=';
         n += crn_diag_itoa(b + n, (int)gettid());
         b[n++]='\n';
-        (void)!write(2, b, n);
+        crn_write_stderr(b, (size_t)n);
         // 诊断：全部 machine 的 switching/begin/end 快照，定位是否有真泄漏
         // 或 wide-hold（执行期 v==1）。GC 锁内保持 write+itoa，无分配。
         for (int mcid = 1; mcid <= 5; mcid++) {
@@ -2409,7 +2489,7 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
             c[q++]=' '; c[q++]='O'; c[q++]='y'; c[q++]='=';
             for (int z = 0; oyb[z] != 0 && q < 540; z++) c[q++]=oyb[z];
             c[q++]='\n';
-            (void)!write(2, c, q);
+            crn_write_stderr(c, (size_t)q);
         }
     }
     break;
@@ -2572,6 +2652,7 @@ void crn_dump_fibers() {
     linfo2("grcnt=%d\n", grcnt);
 }
 
+#ifdef SIGPIPE
 static void crn_ignore_signal(int signo) {
     /* 这里只忽略信号并计数，不打日志：日志路径最终会 write(2)，
      * 若 stderr 是坏管道，write() 返回 EPIPE 会再次投递 SIGPIPE，
@@ -2581,6 +2662,7 @@ static void crn_ignore_signal(int signo) {
     // linfo2("catched signal and ignored %d\n", signo);
     (void)signo;
 }
+#endif
 
 #include "gcsp_corrector.c"
 
@@ -2643,7 +2725,9 @@ void crn_init_intern() {
 
     // log init here
     // signal(SIGPIPE, SIG_IGN);
+#ifdef SIGPIPE
     signal(SIGPIPE, crn_ignore_signal);
+#endif
     // signal(SIGPWR, crn_ignore_signal);
     // fiber guard page 溢出检测；必须在 machine 线程创建前安装
     if (!rtsets->use_libsigsegv) { crn_fault_detect_init(); }
@@ -2688,6 +2772,7 @@ corona* crn_new() {
     nr->inuseids = crnmap_new_uintptr();
     nr->np = netpoller_new();
 
+#if !defined(_WIN32)
     if (nr->rtsets->use_libsigsegv) {
 	sigsegv_init(&nr->sigdpt);
 	int rv = sigsegv_install_handler(crn_global_fault_handler);
@@ -2695,6 +2780,7 @@ corona* crn_new() {
 	rv = stackoverflow_install_handler(crn_global_so_handler, crn_sigso_altstack, SIGSTKSZ);
 	assert(rv==0);
     }
+#endif
 
     assert(gnr__ == nilptr);
     gnr__ = nr;
@@ -2754,7 +2840,7 @@ void crn_get_stats(crn_inner_stats* st) {
                 ok = 1;
                 break;
             }
-            sched_yield();
+            crn_fiber_yield();
         }
         if (ok) {
             st->fiber_actcnt += ss.nact;
@@ -2816,7 +2902,7 @@ int crn_get_fibers(crn_fiber_info* out, int cap) {
             if (crnmap_foreach(mc->grs, crn_fiber_snap_cb, &s)) {
                 break;
             }
-            sched_yield();
+            crn_fiber_yield();
         }
     }
     return s.n;
