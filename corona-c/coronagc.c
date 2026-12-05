@@ -1,5 +1,9 @@
 #include <assert.h>
-#include <dlfcn.h>
+#if defined(_WIN32)
+# include <windows.h>
+#else
+# include <dlfcn.h>
+#endif
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -58,6 +62,11 @@ int crn_sleepms_nohook(int val) {
 
     int64_t fd = 1000*(val <= 0 ? (1234/1000) : val); // in us
     int64_t us = fd > 0 ? fd : 1;
+#if defined(_WIN32)
+    /* W1：Windows 无 LD_PRELOAD 式 hook，也不走 netpoller；直接 Sleep。 */
+    Sleep((DWORD)(us / 1000));
+    return 0;
+#else
     struct timespec ts;
     ts.tv_sec  = (time_t)(us / 1000000);
     ts.tv_nsec = (long)(us % 1000000) * 1000L;
@@ -74,6 +83,7 @@ int crn_sleepms_nohook(int val) {
     // extern void (*usleep_f)(int);
 	
 	return rc;
+#endif
 }
 
 int crn_gc_deadlock_detect1() {

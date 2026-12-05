@@ -18,7 +18,7 @@ static struct {
 // 必须在正常上下文调用（不能是 GC 回调/信号处理器）。
 // 每个线程启动阶段调一次即可；重复调用同一 tid 不覆盖。
 static void crn_sp_cache_self() {
-#ifndef _WIN64
+#ifndef _WIN32
     void* tid = (void*)(uintptr_t)pthread_self();
     char* stack_addr = 0; size_t stack_size = 0;
     // corona_util.h: thread_getstack 在各平台取当前线程栈底/大小
@@ -40,7 +40,7 @@ static void crn_sp_cache_self() {
 static void crn_sp_corrector(void** sp_ptr, void* tid) {
     size_t stack_size;
     char* stack_addr;
-#ifdef _WIN64
+#ifdef _WIN32
     ULONG_PTR stack_low, stack_high;
     GetCurrentThreadStackLimits(&stack_low, &stack_high);
     stack_size = stack_high - stack_low;

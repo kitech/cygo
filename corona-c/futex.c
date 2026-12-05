@@ -2,7 +2,11 @@
 #include <pthread.h>
 #include <collect_cds.h>
 
+#if defined(_WIN32)
+# include "iohook_win.h"
+#else
 #include "iohook.h"
+#endif
 #include "futex.h"
 #include "coronagc.h"
 #include "coronapriv.h"

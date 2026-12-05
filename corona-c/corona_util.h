@@ -8,6 +8,7 @@
 
 #if defined(_WIN32)
 /* no signal mask on Windows */
+# include <windows.h>
 #else
 # include <signal.h>
 /* 把 GC suspend/restart 信号加入 sa_mask（不屏蔽 SIGSEGV/SIGBUS）。 */
@@ -88,6 +89,17 @@ static int thread_getstack(pthread_t pth, void** stk, size_t* size) {
     *size = (size_t)ss.ss_size;
     *stk  = (char*)ss.ss_sp - ss.ss_size;
     return ret;
+}
+#elif defined(_WIN32)
+#define thread_setname0(name) ((void)0)
+#define thread_setname(th, name) ((void)0)
+static int thread_getstack(pthread_t pth, void** stk, size_t* size) {
+    (void)pth;
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    *stk = (void*)lo;
+    *size = (size_t)(hi - lo);
+    return 0;
 }
 #else
 #define thread_setname0(name) pthread_setname_np(pthread_self(), name)

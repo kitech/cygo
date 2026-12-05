@@ -6,13 +6,15 @@
 #include <stdint.h>
 #include <time.h>
 
-#include <sys/param.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <sys/param.h>
 #include <sys/syscall.h>
 #if defined(__FreeBSD__)
 # include <sys/thr.h>
 #elif defined(__NetBSD__)
 # include <lwp.h>
+#endif
 #endif
 // #include <threads.h>
 #include <pthread.h>
@@ -24,7 +26,9 @@
 
 // #include "coronapriv.h"
 #include "futex.h"
+#if !defined(_WIN32)
 #include "iohook.h"
+#endif
 #include "rxilog.h"
 #include "atomic.h"
 #include <gc/gc.h>
@@ -165,6 +169,8 @@ pid_t gettid() {
         return (pid_t)_lwp_self();
     #elif defined(__OpenBSD__)
         return getthrid();
+    #elif defined(_WIN32)
+        return (pid_t)GetCurrentThreadId();
     #elif defined(SYS_gettid)
         return (pid_t)syscall(SYS_gettid);
     #else
