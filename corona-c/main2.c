@@ -48,7 +48,6 @@ extern int eventfd(unsigned int initval, int flags);
 
 #include "iohook.h"
 
-extern pid_t gettid();
 extern int g_hooked_fncnt;
 
 // ------------------------------------------------------------------ options
@@ -1303,7 +1302,7 @@ static void* run_scenario(int id) {
 
 static void watchdog(void* arg) {
     (void)arg;
-    linfo("watchdog: enter tid=%d\n", gettid());
+    linfo("watchdog: enter tid=%d\n", crn_gettid());
     while (!g_stopping && now_ms() < g_deadline_ms) {
         sleep(5);
         long t = now_ms();
@@ -1332,7 +1331,7 @@ static void stats_dump(void) {
 
 static void controller(void* arg) {
     (void)arg;
-    linfo("controller: enter tid=%d\n", gettid());
+    linfo("controller: enter tid=%d\n", crn_gettid());
     for (int i = 0; i < S_MAX; i++) {
         if (!atomic_load(&g_enabled[i])) continue;
         void (*entry)(void*) = run_scenario(i);
@@ -1344,7 +1343,7 @@ static void controller(void* arg) {
     }
     linfo("posted %d scenarios %d\n", atomic_load(&g_posted), 0);
     crn_post(watchdog, 0);
-    linfo("controller: watchdog posted tid=%d\n", gettid());
+    linfo("controller: watchdog posted tid=%d\n", crn_gettid());
 
     long stats_at = now_ms() + g_stats_sec * 1000L;
     while (!g_stopping && now_ms() < g_deadline_ms) {
@@ -1368,9 +1367,9 @@ static void controller(void* arg) {
     linfo("DONE posted=%d finished=%d\n", posted, fin);
     if (t_fails > 0) { linfo("FAIL checks=%d\n", t_fails); }
     if (g_destroy_on_exit) {
-        linfo("controller: crn_destroy begin tid=%d\n", gettid());
+        linfo("controller: crn_destroy begin tid=%d\n", crn_gettid());
         crn_destroy(crn_get());
-        linfo("controller: crn_destroy done tid=%d\n", gettid());
+        linfo("controller: crn_destroy done tid=%d\n", crn_gettid());
     }
     g_controller_rc = (t_fails > 0 || fin < posted) ? 1 : 0;
     linfo("controller: set done rc=%d\n", g_controller_rc);
@@ -1413,7 +1412,7 @@ int main(void) {
     install_fatal_handlers();
     install_term_handlers();
     maybe_allow_ptrace();
-    linfo("main2: init begin tid=%d\n", gettid());
+    linfo("main2: init begin tid=%d\n", crn_gettid());
     // register the per-thread handler hook BEFORE crn_init: machine threads are
     // created during init, and only threads created afterwards run the callback
     // (otherwise a fiber stack overflow on those threads dies without markers)
@@ -1428,15 +1427,15 @@ int main(void) {
         (void)poll(0, 0, 0);
         if (g_hooked_fncnt < 0) g_hooked_fncnt = -g_hooked_fncnt - 1;
     }
-    linfo("main2: hooked_fncnt=%d tid=%d\n", crn_hooked_fncnt(), gettid());
-    linfo("main2: initHook done tid=%d\n", gettid());
+    linfo("main2: hooked_fncnt=%d tid=%d\n", crn_hooked_fncnt(), crn_gettid());
+    linfo("main2: initHook done tid=%d\n", crn_gettid());
     corona* nr0 = crn_new();
     linfo("main2: crn_new ok nr=%p\n", (void*)nr0);
     crn_set_thread_createcb(thread_create_cb, 0);
     crn_init(nr0);
-    linfo("main2: crn_init returned tid=%d\n", gettid());
+    linfo("main2: crn_init returned tid=%d\n", crn_gettid());
     crn_wait_init_done(nr0);
-    linfo("main2: crn_wait_init_done ok tid=%d\n", gettid());
+    linfo("main2: crn_wait_init_done ok tid=%d\n", crn_gettid());
 
     g_seconds = env_i("CRN2_SECONDS", 3600);
     g_seed = env_u("CRN2_SEED", (unsigned)time(0));
@@ -1464,7 +1463,7 @@ int main(void) {
           g_seconds, g_seed, g_stats_sec, g_dns, g_deep, g_overflow);
 
     crn_post(controller, 0);
-    linfo("main2: controller posted, waiting tid=%d\n", gettid());
+    linfo("main2: controller posted, waiting tid=%d\n", crn_gettid());
     for (;;) {
         if (g_controller_done) break;
         sleep(1);

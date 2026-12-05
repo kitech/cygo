@@ -124,7 +124,11 @@ int crn_is_ptr_onstack(void* ptr, void* stkbtm, size_t stksz, int out);
 
 /////////////////
 
-pid_t gettid();
+/* 跨平台线程 id（仅用于日志/诊断）：Windows=GetCurrentThreadId，
+ * Linux=syscall(SYS_gettid)，macOS/BSD 各有分支。
+ * 统一返回 int：mingw 在 _WIN64 下 pid_t=__int64，沿用 pid_t 会与
+ * 调用方的 `int` 声明冲突（x86_64-windows-gnu 编不过）。 */
+int crn_gettid(void);
 
 int (array_randcmp) (const void*a, const void*b);
 

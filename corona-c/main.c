@@ -39,7 +39,7 @@ int crn_epoll_wait(int epfd, struct epoll_event *events,
 #endif
 
 void hello(void*arg) {
-    int tid = gettid();
+    int tid = crn_gettid();
     linfo("called %d %d, %ld\n", arg, tid, time(0));
     // assert(1==2);
     for (int i = 0; i < 9; i++) {
@@ -52,7 +52,7 @@ void hello(void*arg) {
     }
     sleep(2);
     linfo("hello(%d) end %d %ld\n", arg, tid, time(0)); // this tid not begin tid???
-    assert(gettid() == tid);
+    assert(crn_gettid() == tid);
 }
 
 
@@ -109,11 +109,11 @@ int main() {
         (void)poll(0, 0, 0);
         if (g_hooked_fncnt < 0) g_hooked_fncnt = -g_hooked_fncnt - 1;
     }
-    linfo("main: hooked_fncnt=%d tid=%d\n", crn_hooked_fncnt(), gettid());
+    linfo("main: hooked_fncnt=%d tid=%d\n", crn_hooked_fncnt(), crn_gettid());
     nr = crn_new();
     crn_init(nr);
     crn_wait_init_done(nr);
-    linfo("corona init done %d, %d, pth %p\n", 12345, gettid(), pthread_self());
+    linfo("corona init done %d, %d, pth %p\n", 12345, crn_gettid(), pthread_self());
 
     // test_glob_sigsegv_handle();
     // crn_post(test_glob_sigsegv_handle, (void*)42);

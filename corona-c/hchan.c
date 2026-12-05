@@ -34,7 +34,7 @@ void crn_hcdata_woke_set(crn_hcdata*d, fiber* wkgr, crn_hchan* hc, int wkcase, v
 }
 
 static void crn_hchan_finalizer(void* hc) {
-    linfo("hchan dtor %p %d\n", hc, gettid());
+    linfo("hchan dtor %p %d\n", hc, crn_gettid());
     // assert(1==2);
 }
 

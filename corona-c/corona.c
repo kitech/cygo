@@ -86,7 +86,7 @@ typedef struct machine {
     int sw_begin; // 诊断：crn_switch_begin 成功计数
     int sw_end;   // 诊断：crn_switch_end 计数
     int sw_site;  // 诊断：最近一次 begin 的调用点（1=sched,2=forward,3=suspend）
-    int tid;      // 诊断：gettid()，用于 /proc 采样线程状态
+    int tid;      // 诊断：crn_gettid()，用于 /proc 采样线程状态
     int sw_rf;    // 诊断：本次 run_one 是否 first-run
     int wantgclock; // deprecated, should global value, not machine scope
     yieldinfo yinfo;
@@ -130,7 +130,6 @@ extern void corowp_destroy (coro_context *ctx);
 extern void* corowp_mu_addr(void);
 extern int corowp_stack_alloc (coro_stack *stack, unsigned int size);
 extern void corowp_stack_free(coro_stack* stack);
-extern int gettid();
 
 static corona* gnr__ = 0;
 static void(*crn_thread_createcb)(void* arg) = 0;
@@ -1281,7 +1280,7 @@ crn_fiber_stackaddr_cur(void** addr, size_t *size) {
 void* crn_fiber_getspec(void* spec) {
     fiber* gr = crn_fiber_getcur();
     if (gr == 0) {
-        linfo("Not fiber, main/poller thread %d?\n", gettid());
+        linfo("Not fiber, main/poller thread %d?\n", crn_gettid());
         return 0;
     }
     void* v = nilptr;
@@ -1292,7 +1291,7 @@ void* crn_fiber_getspec(void* spec) {
 void crn_fiber_setspec(void* spec, void* val) {
     fiber* gr = crn_fiber_getcur();
     if (gr == 0) {
-        linfo("Not fiber, main/poller thread %d?\n", gettid());
+        linfo("Not fiber, main/poller thread %d?\n", crn_gettid());
         return;
     }
     void* oldv = nilptr;
@@ -1357,14 +1356,14 @@ void crn_procer_setname(int id) {
 static
 void* crn_procer_netpoller(void*arg) {
     machine* mc = (machine*)arg;
-    mc->tid = (int)gettid();
+    mc->tid = (int)crn_gettid();
     gcurmcobj = mc;
     struct GC_stack_base stksb = {};
     GC_get_stack_base(&stksb);
     // GC_register_my_thread(&stksb);
     mc->gchandle = GC_get_my_stackbottom(&mc->stksb);
     crn_sp_cache_self();
-    ltrace("%d, %d\n", mc->id, gettid());
+    ltrace("%d, %d\n", mc->id, crn_gettid());
     crn_procer_setname(mc->id);
 
     netpoller_loop();
@@ -1379,14 +1378,14 @@ void* crn_procer_netpoller(void*arg) {
 
 static void* crn_procer1(void*arg) {
     machine* mc = (machine*)arg;
-    mc->tid = (int)gettid();
+    mc->tid = (int)crn_gettid();
     gcurmcobj = mc;
     struct GC_stack_base stksb = {};
     GC_get_stack_base(&stksb);
     // GC_register_my_thread(&stksb);
     mc->gchandle = GC_get_my_stackbottom(&mc->stksb);
     crn_sp_cache_self();
-    // linfo("%d %d\n", mc->id, gettid());
+    // linfo("%d %d\n", mc->id, crn_gettid());
     crn_procer_setname(mc->id);
     crn_set_inited(gnr__, true);
     int rv = pmutex_lock(&gnr__->initmu);
@@ -1689,7 +1688,7 @@ void crn_procer_yield_commit(machine* mc, fiber* gr) {
 }
 static void* crn_procerx(void*arg) {
     machine* mc = (machine*)arg;
-    mc->tid = (int)gettid();
+    mc->tid = (int)crn_gettid();
     gcurmcobj = mc;
     GC_get_stack_base(&mc->stksb);
     // GC_register_my_thread(&mc->stksb);
@@ -1700,7 +1699,7 @@ static void* crn_procerx(void*arg) {
     }
     crn_machine_fault_setup(mc);
 
-    // linfo("%d %d\n", mc->id, gettid());
+    // linfo("%d %d\n", mc->id, crn_gettid());
     crn_procer_setname(mc->id);
     gcurmcid__ = mc->id;
     machine *mcold = mc;
@@ -2024,7 +2023,7 @@ void crn_gc_push_other_roots1(void) {
     if (nr != nilptr && nr->inited == false) return;
     // if (gcurmcid__ != 0) return;
 
-    // linfo2("tid=%d mcid=%d\n", gettid(), gcurmcid__);
+    // linfo2("tid=%d mcid=%d\n", crn_gettid(), gcurmcid__);
     int grcnt = 0;
     int executing_cnt = 0;
     extern HashTable* crnmap_getraw(crnmap* table);
@@ -2097,14 +2096,14 @@ void crn_gc_push_other_roots1(void) {
             }
         }
     }
-    // linfo2("tid=%d mchs=%d grs=%d runcnt=%d\n", gettid(), 3, grcnt, executing_cnt);
+    // linfo2("tid=%d mchs=%d grs=%d runcnt=%d\n", crn_gettid(), 3, grcnt, executing_cnt);
 }
 static void crn_gc_push_other_roots2() {
     corona* nr = crn_get();
     if (nr == nilptr || (nr != nilptr && nr->inited == false)) return;
     // if (gcurmcid__ != 0) return;
 
-    linfo2("tid=%d mcid=%d\n", gettid(), gcurmcid__);
+    linfo2("tid=%d mcid=%d\n", crn_gettid(), gcurmcid__);
 }
 
 // check is all parking
@@ -2200,7 +2199,7 @@ static void crn_machine_check_allpark() {
     // GC_alloc_lock();
 }
 static void crn_gc_start_proc() {
-    // linfo2("gc start %d\n", gettid());
+    // linfo2("gc start %d\n", crn_gettid());
     corona* nr = crn_get();
     if (nr == nilptr || (nr != nilptr && nr->inited == false)) return;
     int rv = atomic_casint(&nr->stopworld,0,1);
@@ -2215,7 +2214,7 @@ static void crn_gc_start_proc() {
     // crn_machine_check_allpark();
 }
 static void crn_gc_stop_proc() {
-    // linfo2("gc finished %d\n", gettid());
+    // linfo2("gc finished %d\n", crn_gettid());
     corona* nr = crn_get();
     if (nr == nilptr || (nr != nilptr && nr->inited == false)) return;
     int nochkid = gcurmcid__;
@@ -2387,7 +2386,7 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
         b[n++]=' '; b[n++]='h'; b[n++]='c'; b[n++]='=';
         n += crn_diag_hex(b + n, (uintptr_t)corowp_mu_addr());
         b[n++]=' '; b[n++]='c'; b[n++]='t'; b[n++]='=';
-        n += crn_diag_itoa(b + n, (int)gettid());
+        n += crn_diag_itoa(b + n, (int)crn_gettid());
         b[n++]='\n';
         crn_write_stderr(b, (size_t)n);
         // 诊断：全部 machine 的 switching/begin/end 快照，定位是否有真泄漏
@@ -2521,7 +2520,7 @@ void crn_gc_on_collection_event(GC_EventType evty) {
 
     // GC_alloc_unlock();
     if (evty == GC_EVENT_PRE_STOP_WORLD) {
-        linfo2("%d %d\n", evty, gettid());
+        linfo2("%d %d\n", evty, crn_gettid());
         for (int i = 3; i <= 5; i++ ) {
             machine* mc = crn_machine_get(i);
             if (mc == 0) {
@@ -2995,9 +2994,9 @@ corona* crn_init_and_wait_done() {
     if (!crn_is_inited(nr)) {
         crn_init(nr);
         if (!crn_is_inited(nr)) {
-        ltrace("wait signal...%d %d\n", nr->inited, gettid());
+        ltrace("wait signal...%d %d\n", nr->inited, crn_gettid());
         crn_wait_init_done(nr);
-        ltrace("wait signal done %d %d\n", nr->inited, gettid());
+        ltrace("wait signal done %d %d\n", nr->inited, crn_gettid());
         // dumphtkeys(nr->mchs);
         checkhtkeys(nr->mchs);
         }

@@ -1,0 +1,419 @@
+//! winprobe.zig — Windows 栈 grow/shrink/GC/溢出 探针（W1）。
+//!
+//! 独立于 main2.c / tests，用 `zig build -Dtarget=...-windows-gnu winprobe`
+//! 交叉编译后由 wine 运行；不并入 Linux 测试链路。
+//!
+//! 用例由环境变量 WINPROBE_CASE 选择：
+//!   grow      深层递归触发 guard grow，断言峰值栈 > 初始可用栈
+//!   shrink    先 grow、浅层 park、再由另一个 fiber 触发 GC stop-world shrink；
+//!             方向由 C 侧 stderr 的 "crn stack shrink" 日志佐证（runner grep），
+//!             本进程只校验恢复后 canary/栈仍可用（最终结果）
+//!   gc        park 的 fiber 栈上指针是唯一引用，GC_gcollect 后对象仍存活
+//!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
+//!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
+//!
+//! 设计约束：不依赖 grow/shrink 次数；只看方向（grow 峰值 / shrink 日志）
+//! 与最终结果（canary、GC 对象、退出码）。探针不打印 stub 假数据：任何
+//! 校验失败都会让进程以非 0（非 70）退出。
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+comptime {
+    if (builtin.os.tag != .windows)
+        @compileError("winprobe.zig 是 Windows-only 探针；请用 -Dtarget=*-windows-gnu 构建");
+}
+
+// ===========================================================================
+// opaque 句柄别名：风格对齐 zigsrc/corona_zig.zig 的 voidptr/coidptr，
+// 并按 C 头里的 opaque typedef 一一对应。
+// ===========================================================================
+const voidptr = ?*anyopaque; // C: void*
+const coidptr = ?*const anyopaque; // C: const void*
+
+// corona.h: typedef struct corona corona;
+const Corona = opaque {};
+// hchan.h: typedef struct crn_scase crn_scase;
+const CrnScase = opaque {};
+
+// crn_fiber_info 是具体结构体（探针要读字段），必须保持 extern struct，
+// 精确对齐 crnpub.h 的布局；不能做 opaque。
+const FiberInfo = extern struct {
+    version: c_int,
+    id: c_int,
+    mcid: c_int,
+    state: c_int,
+    pkreason: c_int,
+    stksz: usize,
+    used_stksz: usize,
+};
+
+// ===========================================================================
+// C ABI：corona-c（与 crnpub.h / corona.h / t00_common.h 对齐）
+// ===========================================================================
+extern fn initHook() void;
+extern fn crn_new() ?*Corona;
+extern fn crn_init(nr: ?*Corona) void;
+extern fn crn_wait_init_done(nr: ?*Corona) void;
+extern fn crn_goid() c_int;
+extern fn crn_post(cb: *const fn (voidptr) callconv(.c) void, arg: voidptr) c_int;
+extern fn crn_post_sized(cb: *const fn (voidptr) callconv(.c) void, arg: voidptr, stksz: usize) c_int;
+extern fn crn_get_fibers(out: ?[*]FiberInfo, cap: c_int) c_int;
+
+// hchan API 在 t00_common.h 里由测试自行 extern；探针同样手写声明。
+// crn_hchan 是具体结构体，这里只当不透明指针传递。
+extern fn crn_hchan_new(cap: c_int) voidptr;
+extern fn crn_hchan_send(hc: voidptr, data: voidptr) c_int;
+extern fn crn_hchan_recv(hc: voidptr, pdata: *voidptr) c_int;
+extern fn crn_hchan_close(hc: voidptr) c_int;
+
+// BDWGC
+extern fn GC_gcollect() void;
+extern fn GC_malloc(n: usize) voidptr;
+
+// kernel32（Windows-only；std 0.17 未暴露 Sleep/GetTickCount64）
+extern "kernel32" fn Sleep(ms: u32) callconv(.winapi) void;
+extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+
+// ===========================================================================
+// 常量 / 全局同步
+// ===========================================================================
+const GROW_STK: usize = 64 * 1024; // grow/shrink 用例的初始可用栈
+const OVF_STK: usize = 64 * 1024; // overflow 用例的初始可用栈
+const GROW_DEPTH: u32 = 320; // 约 350K 帧，足以从 64K 触发多次 grow
+const CANARY_LEN: usize = 64;
+
+const STAGE_IDLE: u32 = 0;
+const STAGE_READY: u32 = 1;
+const STAGE_DONE: u32 = 2;
+
+// fiber state: 0 nostack / 1 runnable / 2 executing / 3 waiting / 4 finished
+const STATE_WAITING: c_int = 3;
+
+const E_RESULT: u32 = 1;
+const E_CANARY: u32 = 2;
+const E_GC: u32 = 3;
+
+const SNAP_CAP: usize = 64;
+
+var g_stage = std.atomic.Value(u32).init(STAGE_IDLE);
+var g_gc_done = std.atomic.Value(u32).init(0);
+var g_status = std.atomic.Value(u32).init(0);
+var g_release: voidptr = null;
+
+// ===========================================================================
+// 小工具（只在 main 线程调用）
+// ===========================================================================
+fn nowMs() u64 {
+    return GetTickCount64();
+}
+
+fn die(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("WINPROBE FAIL: " ++ fmt ++ "\n", args);
+    std.process.exit(1);
+}
+
+fn spinUntil(flag: *std.atomic.Value(u32), want: u32, timeout_ms: u64) bool {
+    const start = nowMs();
+    var spins: u32 = 0;
+    while (true) {
+        if (flag.load(.acquire) == want) return true;
+        if (nowMs() -% start > timeout_ms) return false;
+        spins +%= 1;
+        if ((spins & 0xFFF) == 0) {
+            Sleep(1); // 让出 CPU，别把 machine 线程饿死
+        } else {
+            std.atomic.spinLoopHint();
+        }
+    }
+}
+
+// ===========================================================================
+// fiber 侧：只写原子量/通道，不打印（避免在 fiber 上下文里阻塞 io 锁）
+// ===========================================================================
+fn setStatus(code: u32) void {
+    _ = g_status.fetchAdd(code, .acq_rel);
+}
+
+fn fillCanary(buf: *[CANARY_LEN]u8, seed: u8) void {
+    var i: usize = 0;
+    while (i < buf.len) : (i += 1) {
+        buf[i] = seed ^ @as(u8, @truncate(i *% 37));
+    }
+}
+
+fn canaryOk(buf: *const [CANARY_LEN]u8, seed: u8) bool {
+    var i: usize = 0;
+    while (i < buf.len) : (i += 1) {
+        if (buf[i] != (seed ^ @as(u8, @truncate(i *% 37)))) return false;
+    }
+    return true;
+}
+
+// 每帧 1KB；用栈地址派生内容，避免被优化掉，确保真的消耗栈。
+noinline fn deep(n: u32, seed: u64) u64 {
+    var buf: [1024]u8 = undefined;
+    const a: u64 = @intCast(@intFromPtr(&buf));
+    var i: usize = 0;
+    while (i < buf.len) : (i += 1) {
+        const iv: u64 = @intCast(i);
+        buf[i] = @truncate(a ^ seed ^ (@as(u64, n) *% 131) ^ iv);
+    }
+    std.mem.doNotOptimizeAway(&buf);
+    if (n == 0) {
+        var s: u64 = seed;
+        for (buf) |b| s = s *% 131 +% b;
+        return s;
+    }
+    const child = @call(.never_tail, deep, .{ n - 1, seed *% 6364136223846793005 +% 1 });
+    var s: u64 = child ^ a;
+    for (buf) |b| s = s *% 131 +% b;
+    return s;
+}
+
+fn park() void {
+    // 先置 READY，再阻塞到通道；main 会等 state==waiting 才继续，
+    // 所以不会在 fiber 尚未真正 park 时触发 shrink GC。
+    g_stage.store(STAGE_READY, .release);
+    var v: voidptr = null;
+    _ = crn_hchan_recv(g_release, &v);
+}
+
+fn workerGrow(_: voidptr) callconv(.c) void {
+    var canary: [CANARY_LEN]u8 = undefined;
+    fillCanary(&canary, 0x3c);
+    const r = deep(GROW_DEPTH, 0xA5A5_1234);
+    std.mem.doNotOptimizeAway(r);
+    park();
+    if (!canaryOk(&canary, 0x3c)) setStatus(E_CANARY);
+    g_stage.store(STAGE_DONE, .release);
+}
+
+fn workerShrink(_: voidptr) callconv(.c) void {
+    var canary: [CANARY_LEN]u8 = undefined;
+    fillCanary(&canary, 0x77);
+    const r = deep(GROW_DEPTH, 0x1357_9BDF);
+    std.mem.doNotOptimizeAway(r);
+
+    // deep 已返回：此刻是本 fiber 的浅层帧；GC stop-world 会据此 shrink。
+    park();
+
+    if (!canaryOk(&canary, 0x77)) setStatus(E_CANARY);
+    // shrink 之后栈仍应可用：再做一次较浅的递归，canary 保持完好。
+    const r2 = deep(32, 0x2468_ACE0);
+    std.mem.doNotOptimizeAway(r2);
+    if (!canaryOk(&canary, 0x77)) setStatus(E_CANARY);
+    g_stage.store(STAGE_DONE, .release);
+}
+
+fn workerGc(_: voidptr) callconv(.c) void {
+    // 指针只放在本 fiber 栈上的 address-taken volatile slot 里；
+    // 不落任何全局/静态根，否则测不到“parked fiber 栈是否被扫描”。
+    var slot: voidptr = null;
+    const vp: *volatile voidptr = &slot;
+
+    const raw = GC_malloc(64);
+    if (raw == null) {
+        setStatus(E_GC);
+        park();
+        g_stage.store(STAGE_DONE, .release);
+        return;
+    }
+    vp.* = raw;
+    const p: [*]u8 = @ptrCast(raw.?);
+    var i: usize = 0;
+    while (i < 64) : (i += 1) p[i] = 0xA5;
+    std.mem.doNotOptimizeAway(&slot);
+
+    park();
+
+    const cur = vp.*;
+    if (cur == null) {
+        setStatus(E_GC);
+    } else {
+        const q: [*]const u8 = @ptrCast(cur.?);
+        if (q[0] != 0xA5 or q[63] != 0xA5) setStatus(E_GC);
+    }
+    g_stage.store(STAGE_DONE, .release);
+}
+
+noinline fn overflowRec(n: u64) void {
+    var buf: [1024]u8 = undefined;
+    buf[0] = @truncate(n);
+    std.mem.doNotOptimizeAway(&buf);
+    @call(.never_tail, overflowRec, .{n +% 1});
+}
+
+fn workerOverflow(_: voidptr) callconv(.c) void {
+    overflowRec(0); // 正常永远不返回：VEH 判定真溢出 -> ExitProcess(70)
+    // 若能返回，说明溢出没被识别；让 main 以非 70 失败。
+    g_stage.store(STAGE_DONE, .release);
+}
+
+// 收集器 fiber：在已注册 GC 的 fiber 线程上跑 stop-world GC。
+// want_noise!=null 时，GC 之后用同尺寸块覆盖可能被回收的 64B 槽位，
+// 若对象真的被回收，worker 的悬垂指针会读到 0x5A 而不是 0xA5。
+fn collector(arg: voidptr) callconv(.c) void {
+    GC_gcollect();
+    if (arg != null) {
+        var i: usize = 0;
+        while (i < 2048) : (i += 1) {
+            const q = GC_malloc(64) orelse break;
+            const b: [*]u8 = @ptrCast(q);
+            var j: usize = 0;
+            while (j < 64) : (j += 1) b[j] = 0x5A;
+        }
+    }
+    g_gc_done.store(1, .release);
+}
+
+fn releaser(_: voidptr) callconv(.c) void {
+    const dummy: *anyopaque = @ptrFromInt(0x1000);
+    _ = crn_hchan_send(g_release, dummy);
+}
+
+// ===========================================================================
+// main 侧：编排 / 校验 / 打印
+// ===========================================================================
+fn postWorker(cb: *const fn (voidptr) callconv(.c) void, stksz: usize) c_int {
+    g_stage.store(STAGE_IDLE, .release);
+    g_status.store(0, .release);
+    const id = if (stksz == 0)
+        crn_post(cb, null)
+    else
+        crn_post_sized(cb, null, stksz);
+    if (id <= 0) die("crn_post 返回 {d}", .{id});
+    return id;
+}
+
+// 等到目标 fiber 进入 waiting 且从快照拿到它的字段。
+fn waitForParked(id: c_int, timeout_ms: u64) ?FiberInfo {
+    const start = nowMs();
+    var buf: [SNAP_CAP]FiberInfo = undefined;
+    var spins: u32 = 0;
+    while (nowMs() -% start <= timeout_ms) {
+        const n = crn_get_fibers(buf[0..].ptr, SNAP_CAP);
+        if (n > 0) {
+            const lim: usize = @intCast(@min(n, SNAP_CAP));
+            var i: usize = 0;
+            while (i < lim) : (i += 1) {
+                if (buf[i].id == id and buf[i].state == STATE_WAITING) {
+                    return buf[i];
+                }
+            }
+        }
+        spins +%= 1;
+        if ((spins & 0xFFF) == 0) {
+            Sleep(1);
+        } else {
+            std.atomic.spinLoopHint();
+        }
+    }
+    return null;
+}
+
+fn runCollector(want_noise: bool) void {
+    g_gc_done.store(0, .release);
+    const arg: voidptr = if (want_noise) @as(*anyopaque, @ptrFromInt(0x1000)) else null;
+    const id = crn_post(collector, arg);
+    if (id <= 0) die("post collector 返回 {d}", .{id});
+    if (!spinUntil(&g_gc_done, 1, 120000)) die("GC 未完成", .{});
+}
+
+fn releaseAndWait() void {
+    const rid = crn_post(releaser, null);
+    if (rid <= 0) die("post releaser 返回 {d}", .{rid});
+    if (!spinUntil(&g_stage, STAGE_DONE, 120000)) die("worker 未在超时内结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("worker 校验失败 code={d}", .{st});
+}
+
+fn caseGrow() void {
+    const id = postWorker(workerGrow, GROW_STK);
+    const fi = waitForParked(id, 60000) orelse die("grow worker 未 park", .{});
+    std.debug.print(
+        "WINPROBE grow: id={d} stksz={d} peak={d} initial={d}\n",
+        .{ id, fi.stksz, fi.used_stksz, GROW_STK },
+    );
+    // 方向：grow 后峰值必须超过初始可用栈。
+    if (fi.used_stksz <= GROW_STK + 4096) {
+        die("未见 grow：peak={d} 未超过 initial={d}", .{ fi.used_stksz, GROW_STK });
+    }
+    releaseAndWait();
+    std.debug.print("WINPROBE grow: PASS (peak>{d}, canary ok)\n", .{GROW_STK});
+}
+
+fn caseShrink() void {
+    const id = postWorker(workerShrink, GROW_STK);
+    const fi = waitForParked(id, 60000) orelse die("shrink worker 未 park", .{});
+    std.debug.print(
+        "WINPROBE shrink: id={d} stksz={d} peak={d} initial={d}\n",
+        .{ id, fi.stksz, fi.used_stksz, GROW_STK },
+    );
+    std.debug.print(
+        "WINPROBE shrink: note=方向以 stderr 'crn stack shrink' 日志为准（runner grep）\n",
+        .{},
+    );
+    runCollector(false); // GC stop-world 里对 parked fiber 做 shrink
+    releaseAndWait();
+    std.debug.print("WINPROBE shrink: PASS (resumed, canary ok, stack still usable)\n", .{});
+}
+
+fn caseGc() void {
+    const id = postWorker(workerGc, 0);
+    _ = waitForParked(id, 60000) orelse die("gc worker 未 park", .{});
+    runCollector(true);
+    releaseAndWait();
+    std.debug.print("WINPROBE gc: PASS (parked-fiber 根在 GC 后仍存活)\n", .{});
+}
+
+fn caseOverflow() noreturn {
+    std.debug.print("WINPROBE overflow: 期望进程退出码 70\n", .{});
+    _ = postWorker(workerOverflow, OVF_STK);
+    if (spinUntil(&g_stage, STAGE_DONE, 30000)) {
+        die("overflow fiber 返回而非 ExitProcess(70)", .{});
+    }
+    die("overflow 超时，未观察到退出码 70", .{});
+}
+
+fn caseName() []const u8 {
+    const p = std.c.getenv("WINPROBE_CASE") orelse return "all";
+    return std.mem.span(p);
+}
+
+fn boot() void {
+    initHook();
+    const nr = crn_new() orelse die("crn_new 失败", .{});
+    crn_init(nr);
+    crn_wait_init_done(nr);
+    g_release = crn_hchan_new(0);
+    if (g_release == null) die("crn_hchan_new 失败", .{});
+    std.debug.print("WINPROBE: runtime up (goid={d})\n", .{crn_goid()});
+}
+
+pub fn main() void {
+    boot();
+    const name = caseName();
+    std.debug.print("WINPROBE: case={s}\n", .{name});
+
+    if (std.mem.eql(u8, name, "grow")) {
+        caseGrow();
+    } else if (std.mem.eql(u8, name, "shrink")) {
+        caseShrink();
+    } else if (std.mem.eql(u8, name, "gc")) {
+        caseGc();
+    } else if (std.mem.eql(u8, name, "overflow")) {
+        caseOverflow();
+    } else if (std.mem.eql(u8, name, "all")) {
+        caseGrow();
+        caseShrink();
+        caseGc();
+        std.debug.print("WINPROBE: grow/shrink/gc PASS；开始 overflow\n", .{});
+        caseOverflow();
+    } else {
+        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|overflow|all）", .{name});
+    }
+
+    std.debug.print("WINPROBE: PASS ({s})\n", .{name});
+    std.process.exit(0);
+}

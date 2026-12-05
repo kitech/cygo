@@ -202,7 +202,7 @@ int crn_is_ptr_onstack(void* ptr, void* stkbtm, size_t stksz, int out) {
 
 //////////////
 
-pid_t gettid() {
+int crn_gettid(void) {
     #ifdef __APPLE__
         uint64_t tid = 0, tid2 = 0;
         // real prototype: int pthread_threadid_np(pthread_t, uint64_t *);
@@ -212,20 +212,20 @@ pid_t gettid() {
         assert(rv == 0);
         tid2 = (uint64_t)syscall(SYS_thread_selfid);
         assert(tid == tid2);
-        // pid_t is 32-bit; truncation is intentional (ids are for logging)
-        return (pid_t)tid;
+        // 仅用于日志；32 位截断可接受
+        return (int)tid;
     #elif defined(__FreeBSD__)
         long lwpid = 0;
         thr_self(&lwpid);
-        return (pid_t)lwpid;
+        return (int)lwpid;
     #elif defined(__NetBSD__)
-        return (pid_t)_lwp_self();
+        return (int)_lwp_self();
     #elif defined(__OpenBSD__)
-        return getthrid();
+        return (int)getthrid();
     #elif defined(_WIN32)
-        return (pid_t)GetCurrentThreadId();
+        return (int)GetCurrentThreadId();
     #elif defined(SYS_gettid)
-        return (pid_t)syscall(SYS_gettid);
+        return (int)syscall(SYS_gettid);
     #else
 #error "no thread id primitive: add a branch for this platform"
         return 0;
@@ -328,7 +328,7 @@ void __attribute__((no_instrument_function))
 crn_loglock_rxilog(void* d, int islock) {
     assert(atomic_getint(&crn_loglk_inited));
     // maybe deadlock for other thread suspended
-    uintptr_t tid = gettid();
+    uintptr_t tid = (uintptr_t)crn_gettid();
     if (islock) {
         atomic_setuptr(&crn_loglk_tid, tid);
         pmutex_lock(&crn_loglk);
@@ -511,11 +511,26 @@ const char* grstate2str(grstate s) {
 // thread-local PRNG: the process-global rand()/srand() state was being
 // stomped by every chan_select caller (srand on each call) and by the
 // scheduler's steal randomization. rand_r keeps state per thread.
+#if defined(_WIN32)
+/* mingw 没有 POSIX rand_r()。用线程内 xorshift32 顶替：
+ * 状态仍由 crn_rand() 的 __thread seed 持有，不碰进程全局 rand()。
+ * 调用前已保证 seed != 0（xorshift 要求非 0 种子）。 */
+static unsigned crn_rand_r(unsigned* s) {
+    unsigned x = *s;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return x;
+}
+#else
+static unsigned crn_rand_r(unsigned* s) { return (unsigned)rand_r(s); }
+#endif
 unsigned crn_rand() {
     static __thread unsigned seed;
     if (seed == 0) {
         seed = (unsigned)time(0) ^ (unsigned)(uintptr_t)pthread_self();
         if (seed == 0) { seed = 1; }
     }
-    return (unsigned)rand_r(&seed);
+    return (unsigned)crn_rand_r(&seed);
 }

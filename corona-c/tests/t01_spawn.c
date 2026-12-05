@@ -6,7 +6,7 @@ static crn_hchan* done;
 
 static void worker(void* arg) {
     int id = (int)(uintptr_t)arg;
-    int tid0 = gettid();
+    int tid0 = crn_gettid();
     for (int i = 0; i < 5; i++) {
         void* p = crn_gc_malloc(15550);
         CHECK(p != nilptr, "gc malloc %d/%d", id, i);
@@ -15,7 +15,7 @@ static void worker(void* arg) {
         sleep(0); // yield a bit
     }
     // thread must be the same across yields (main.c hello invariant)
-    CHECK_EQ(gettid(), tid0, "tid changed worker %d", id);
+    CHECK_EQ(crn_gettid(), tid0, "tid changed worker %d", id);
     t_join_send(done);
 }
 
