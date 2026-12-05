@@ -10,6 +10,7 @@
 //!             本进程只校验恢复后 canary/栈仍可用（最终结果）
 //!   gc        park 的 fiber 栈上指针是唯一引用，GC_gcollect 后对象仍存活
 //!   echo      fiber 内用 POSIX 名字 socket/connect/accept/read/write/close 做回环 echo
+//!   multifd   fiber 内用 select / WSAPoll 同时等两个 socket（可读+可写），验证多 fd
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
 //!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
 //!
@@ -88,6 +89,10 @@ extern "ws2_32" fn sendto(s: usize, buf: ?*const anyopaque, len: c_int, flags: c
 extern "ws2_32" fn recvfrom(s: usize, buf: ?*anyopaque, len: c_int, flags: c_int,
     from: ?*SockAddrIn, fromlen: ?*c_int) callconv(.winapi) c_int;
 extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) c_int;
+// select / WSAPoll 多 fd（multifd 用例）
+extern "ws2_32" fn select(nfds: c_int, readfds: ?*FdSet, writefds: ?*FdSet,
+    exceptfds: ?*FdSet, timeout: ?*const TimeVal) callconv(.winapi) c_int;
+extern "ws2_32" fn WSAPoll(fds: [*]WSAPollFd, nfds: c_ulong, timeout: c_int) callconv(.winapi) c_int;
 
 // POSIX 名字：mingw 里 read/write/close 链接到 UCRT 的 _read/_write/_close，
 // 由 iohook_win.c 的进程内 hook 截获。
@@ -118,6 +123,7 @@ const E_RESULT: u32 = 1;
 const E_CANARY: u32 = 2;
 const E_GC: u32 = 3;
 const E_ECHO: u32 = 4;
+const E_MULTIFD: u32 = 5;
 
 const SNAP_CAP: usize = 64;
 
@@ -141,6 +147,24 @@ const SA_LEN: c_int = @intCast(@sizeOf(SockAddrIn));
 fn sockToFd(s: usize) c_int {
     return @bitCast(@as(u32, @truncate(s)));
 }
+
+// Windows fd_set / timeval / WSAPOLLFD（FD_SETSIZE=64，SOCKET=UINT_PTR）
+const FD_SETSIZE = 64;
+const FdSet = extern struct {
+    fd_count: c_uint,
+    fd_array: [FD_SETSIZE]usize,
+};
+const TimeVal = extern struct {
+    sec: c_long,
+    usec: c_long,
+};
+const WSAPollFd = extern struct {
+    fd: usize,
+    events: c_short,
+    revents: c_short,
+};
+const POLLIN: c_short = 0x0100;
+const POLLOUT: c_short = 0x0010;
 
 var g_stage = std.atomic.Value(u32).init(STAGE_IDLE);
 var g_gc_done = std.atomic.Value(u32).init(0);
@@ -361,6 +385,75 @@ fn workerEcho(_: voidptr) callconv(.c) void {
     if (!std.mem.eql(u8, udp_buf[0..], udp_out[0..])) { rc = E_ECHO; return; }
 }
 
+fn workerMultiFd(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    const listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) { rc = E_MULTIFD; return; }
+    defer _ = closesocket(listener);
+    var sa: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    sa.family = @intCast(AF_INET);
+    sa.addr = 0x0100007F;
+    if (bind(listener, &sa, SA_LEN) != 0) { rc = E_MULTIFD; return; }
+    if (listen(listener, 1) != 0) { rc = E_MULTIFD; return; }
+    var slen: c_int = SA_LEN;
+    if (getsockname(listener, &sa, &slen) != 0) { rc = E_MULTIFD; return; }
+
+    const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (client == INVALID_SOCKET) { rc = E_MULTIFD; return; }
+    defer _ = close(sockToFd(client));
+    if (connect(client, &sa, SA_LEN) != 0) { rc = E_MULTIFD; return; }
+    const accepted = accept(listener, null, null);
+    if (accepted == INVALID_SOCKET) { rc = E_MULTIFD; return; }
+    defer _ = close(sockToFd(accepted));
+
+    // (1) 空 accepted 上 select 150ms：应真正挂起等超时，返回 0。
+    var rfds: FdSet = std.mem.zeroes(FdSet);
+    rfds.fd_count = 1;
+    rfds.fd_array[0] = accepted;
+    var tv: TimeVal = .{ .sec = 0, .usec = 150000 };
+    const t0 = nowMs();
+    const n0 = select(0, &rfds, null, null, &tv);
+    const dt = nowMs() -% t0;
+    if (n0 != 0) { rc = E_MULTIFD; return; }
+    if (dt < 100 or dt > 5000) { rc = E_MULTIFD; return; }
+
+    // (2) 写 hello 后，一次 select 同时等 accepted 可读 + client 可写 → 返回 2。
+    var out: [5]u8 = .{ 'h', 'e', 'l', 'l', 'o' };
+    if (write(sockToFd(client), @ptrCast(&out), 5) != 5) { rc = E_MULTIFD; return; }
+    var r2: FdSet = std.mem.zeroes(FdSet);
+    r2.fd_count = 1;
+    r2.fd_array[0] = accepted;
+    var w2: FdSet = std.mem.zeroes(FdSet);
+    w2.fd_count = 1;
+    w2.fd_array[0] = client;
+    var tv2: TimeVal = .{ .sec = 5, .usec = 0 };
+    const n1 = select(0, &r2, &w2, null, &tv2);
+    if (n1 != 2) { rc = E_MULTIFD; return; }
+
+    // (3) WSAPoll 两个 fd：accepted POLLIN + client POLLOUT → 返回 2。
+    var pf: [2]WSAPollFd = .{
+        .{ .fd = accepted, .events = POLLIN, .revents = 0 },
+        .{ .fd = client, .events = POLLOUT, .revents = 0 },
+    };
+    if (WSAPoll(&pf, 2, 5000) != 2) { rc = E_MULTIFD; return; }
+
+    // (4) 读回 hello（数据到这一步仍未被消费）。
+    var buf: [5]u8 = undefined;
+    var got: usize = 0;
+    while (got < 5) {
+        const p: *anyopaque = @ptrCast(&buf[got]);
+        const r = read(sockToFd(accepted), p, @intCast(5 - got));
+        if (r <= 0) { rc = E_MULTIFD; return; }
+        got += @intCast(r);
+    }
+    if (!std.mem.eql(u8, buf[0..], out[0..])) { rc = E_MULTIFD; return; }
+}
+
 // 收集器 fiber：在已注册 GC 的 fiber 线程上跑 stop-world GC。
 // want_noise!=null 时，GC 之后用同尺寸块覆盖可能被回收的 64B 槽位，
 // 若对象真的被回收，worker 的悬垂指针会读到 0x5A 而不是 0xA5。
@@ -492,6 +585,20 @@ fn caseEcho() void {
     std.debug.print("WINPROBE echo: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
 }
 
+fn caseMultiFd() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    if (ready < 15) die("select/WSAPoll 未装上 (hooks={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    _ = postWorker(workerMultiFd, 0);
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("multifd worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("multifd 校验失败 code={d}", .{st});
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE multifd: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
 fn caseOverflow() noreturn {
     std.debug.print("WINPROBE overflow: 期望进程退出码 70\n", .{});
     _ = postWorker(workerOverflow, OVF_STK);
@@ -529,6 +636,8 @@ pub fn main() void {
         caseGc();
     } else if (std.mem.eql(u8, name, "echo")) {
         caseEcho();
+    } else if (std.mem.eql(u8, name, "multifd")) {
+        caseMultiFd();
     } else if (std.mem.eql(u8, name, "overflow")) {
         caseOverflow();
     } else if (std.mem.eql(u8, name, "all")) {
@@ -538,7 +647,7 @@ pub fn main() void {
         std.debug.print("WINPROBE: grow/shrink/gc PASS；开始 overflow\n", .{});
         caseOverflow();
     } else {
-        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|overflow|all）", .{name});
+        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|overflow|all）", .{name});
     }
 
     std.debug.print("WINPROBE: PASS ({s})\n", .{name});

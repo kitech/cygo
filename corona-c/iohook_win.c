@@ -49,6 +49,8 @@ typedef int    (WSAAPI *crn_pfn_ioctlsocket)(SOCKET, long, u_long *);
 typedef int    (__cdecl *crn_pfn_read)(int, void *, unsigned int);
 typedef int    (__cdecl *crn_pfn_write)(int, const void *, unsigned int);
 typedef int    (__cdecl *crn_pfn_close)(int);
+typedef int    (WSAAPI *crn_pfn_select)(int, fd_set *, fd_set *, fd_set *, const struct timeval *);
+typedef int    (WSAAPI *crn_pfn_wsapoll)(WSAPOLLFD *, ULONG, INT);
 
 static crn_pfn_socket      p_socket      = NULL;
 static crn_pfn_connect     p_connect     = NULL;
@@ -60,6 +62,8 @@ static crn_pfn_sendto      p_sendto      = NULL;
 static crn_pfn_shutdown    p_shutdown    = NULL;
 static crn_pfn_closesocket p_closesocket = NULL;
 static crn_pfn_ioctlsocket p_ioctlsocket = NULL;
+static crn_pfn_select      p_select      = NULL;
+static crn_pfn_wsapoll     p_wsapoll     = NULL;
 static crn_pfn_read        p__read       = NULL;
 static crn_pfn_write       p__write      = NULL;
 static crn_pfn_close       p__close      = NULL;
@@ -147,6 +151,18 @@ static void ws_ensure(SOCKET s) {
 
 static void ws_yield(SOCKET s, int ytype) {
     crn_procer_yield((int64_t)(uintptr_t)s, ytype);
+}
+
+/* yieldinfo.fds[19]：多 fd 最多 18 项（含 1 个超时项）。 */
+#define CRN_WIN_YFDS 18
+
+/* 追加一个待挂起事件；容量满或 INVALID 时原样返回 n。 */
+static int ws_push_ev(int64_t *fds, int *ytypes, int n, SOCKET s, int ytype) {
+    if (n >= CRN_WIN_YFDS) return n;
+    if (s == INVALID_SOCKET) return n;
+    fds[n] = (int64_t)(uintptr_t)s;
+    ytypes[n] = ytype;
+    return n + 1;
 }
 
 /* ------------------------------------------------------------ ws2_32 detours */
@@ -297,6 +313,120 @@ static int WSAAPI det_shutdown(SOCKET s, int how) {
     return p_shutdown(s, how);
 }
 
+/* select ↔ Linux pselect：把 read/write 集合拆成 N 个单 fd watcher，
+ * 挂起后由 netpoller 先到先唤醒；醒来先取消其余注册，再零超时重探。 */
+static int WSAAPI det_select(int nfds, fd_set *readfds, fd_set *writefds,
+                             fd_set *exceptfds, const struct timeval *timeout) {
+    InterlockedIncrement(&g_hook_hits);
+    (void)nfds;
+    if (!crn_in_procer()) return p_select(nfds, readfds, writefds, exceptfds, timeout);
+
+    /* 零超时按原语义立即探测。 */
+    if (timeout != NULL && timeout->tv_sec == 0 && timeout->tv_usec == 0)
+        return p_select(nfds, readfds, writefds, exceptfds, timeout);
+
+    int64_t deadline = -1;
+    if (timeout != NULL)
+        deadline = (int64_t)GetTickCount64()
+                 + (int64_t)timeout->tv_sec * 1000
+                 + ((int64_t)timeout->tv_usec + 999) / 1000;
+
+    for (;;) {
+        int64_t fds[CRN_WIN_YFDS];
+        int ytypes[CRN_WIN_YFDS];
+        int n = 0;
+        if (readfds != NULL) {
+            for (unsigned i = 0; i < readfds->fd_count; i++) {
+                SOCKET s = readfds->fd_array[i];
+                if (!ws_user_nb(s)) n = ws_push_ev(fds, ytypes, n, s, YIELD_TYPE_READ);
+            }
+        }
+        if (writefds != NULL) {
+            for (unsigned i = 0; i < writefds->fd_count; i++) {
+                SOCKET s = writefds->fd_array[i];
+                if (!ws_user_nb(s)) n = ws_push_ev(fds, ytypes, n, s, YIELD_TYPE_WRITE);
+            }
+        }
+        /* exceptfds 无对应 netpoller ytype：靠零超时重探。 */
+
+        int64_t waitms = -1;
+        if (deadline >= 0) {
+            int64_t now = (int64_t)GetTickCount64();
+            waitms = deadline > now ? deadline - now : 0;
+        }
+        if (n == 0 && waitms < 0) {
+            struct timeval z = {0, 0};
+            return p_select(nfds, readfds, writefds, exceptfds, &z);
+        }
+        if (waitms >= 0 && n < CRN_WIN_YFDS) {
+            fds[n] = waitms > 0 ? waitms : 1;
+            ytypes[n] = YIELD_TYPE_MSLEEP;
+            n++;
+        } else if (n >= CRN_WIN_YFDS) {
+            /* 事件多于 yieldinfo 上限：退化为 1ms 轮询，避免漏唤醒/挂死。 */
+            fds[0] = 1;
+            ytypes[0] = YIELD_TYPE_MSLEEP;
+            n = 1;
+        }
+
+        crn_procer_yield_multi(YIELD_TYPE_SELECT, n, fds, ytypes);
+        netpoller_cancelfiber(crn_fiber_getcur());
+
+        struct timeval z = {0, 0};
+        int rv = p_select(nfds, readfds, writefds, exceptfds, &z);
+        if (rv != 0) return rv;
+        if (deadline >= 0 && (int64_t)GetTickCount64() >= deadline) return 0;
+    }
+}
+
+/* WSAPoll ↔ Linux __poll：与 select 同一套多 fd 挂起/取消/重探循环，
+ * 区别是超时单位 ms（-1 无限）且不跳过调用方设为非阻塞的 socket。 */
+static int WSAAPI det_wsapoll(WSAPOLLFD *fdarray, ULONG nfds, INT timeout) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_wsapoll(fdarray, nfds, timeout);
+    if (timeout == 0) return p_wsapoll(fdarray, nfds, timeout);
+
+    int64_t deadline = -1;
+    if (timeout > 0) deadline = (int64_t)GetTickCount64() + timeout;
+
+    for (;;) {
+        int64_t fds[CRN_WIN_YFDS];
+        int ytypes[CRN_WIN_YFDS];
+        int n = 0;
+        for (ULONG i = 0; i < nfds; i++) {
+            SOCKET s = fdarray[i].fd;
+            if (fdarray[i].events & POLLIN)
+                n = ws_push_ev(fds, ytypes, n, s, YIELD_TYPE_READ);
+            if (fdarray[i].events & POLLOUT)
+                n = ws_push_ev(fds, ytypes, n, s, YIELD_TYPE_WRITE);
+        }
+
+        int64_t waitms = -1;
+        if (deadline >= 0) {
+            int64_t now = (int64_t)GetTickCount64();
+            waitms = deadline > now ? deadline - now : 0;
+        }
+        if (n == 0 && waitms < 0)
+            return p_wsapoll(fdarray, nfds, 0);
+        if (waitms >= 0 && n < CRN_WIN_YFDS) {
+            fds[n] = waitms > 0 ? waitms : 1;
+            ytypes[n] = YIELD_TYPE_MSLEEP;
+            n++;
+        } else if (n >= CRN_WIN_YFDS) {
+            fds[0] = 1;
+            ytypes[0] = YIELD_TYPE_MSLEEP;
+            n = 1;
+        }
+
+        crn_procer_yield_multi(YIELD_TYPE_POLL, n, fds, ytypes);
+        netpoller_cancelfiber(crn_fiber_getcur());
+
+        int rv = p_wsapoll(fdarray, nfds, 0);
+        if (rv != 0) return rv;
+        if (deadline >= 0 && (int64_t)GetTickCount64() >= deadline) return 0;
+    }
+}
+
 /* ------------------------------------------------------------- UCRT detours */
 static int __cdecl det__read(int fd, void *buf, unsigned int count) {
     InterlockedIncrement(&g_hook_hits);
@@ -360,6 +490,8 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "shutdown",    (void *)det_shutdown,    (void **)&p_shutdown);
     crn_try_hook(L"ws2_32.dll", "closesocket", (void *)det_closesocket, (void **)&p_closesocket);
     crn_try_hook(L"ws2_32.dll", "ioctlsocket", (void *)det_ioctlsocket, (void **)&p_ioctlsocket);
+    crn_try_hook(L"ws2_32.dll", "select",      (void *)det_select,      (void **)&p_select);
+    crn_try_hook(L"ws2_32.dll", "WSAPoll",     (void *)det_wsapoll,     (void **)&p_wsapoll);
 
     crn_try_hook_crt("_read",  (void *)det__read,  (void **)&p__read);
     crn_try_hook_crt("_write", (void *)det__write, (void **)&p__write);
