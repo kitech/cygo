@@ -1,8 +1,20 @@
-#include <pthread.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <winsock2.h>
+#include <windows.h>
+#include <stdint.h>
+
+#include "MinHook.h"
+#include "coronapriv.h"
+#include "yieldtypes.h"
 #include "iohook_win.h"
 
-/* W1：Windows 下没有 LD_PRELOAD 式 hook，直接把内部包装指针指向 libc 实现。
- * 未列出的 *_f（socket/read/write/epoll 等）W1 不提供，W2 再接真实后端。 */
+/* pthread 包装指针：futex.c 通过它调用 libc 实现（W1 起保持不变）。 */
 pmutex_lock_t pmutex_lock_f = pthread_mutex_lock;
 pmutex_trylock_t pmutex_trylock_f = pthread_mutex_trylock;
 pmutex_unlock_t pmutex_unlock_f = pthread_mutex_unlock;
@@ -12,10 +24,293 @@ pcond_wait_t pcond_wait_f = pthread_cond_wait;
 pcond_signal_t pcond_signal_f = pthread_cond_signal;
 pcond_broadcast_t pcond_broadcast_f = pthread_cond_broadcast;
 
+/* W1 的 initHook 保持为空：真实 hook 由 crn_win_hook_install() 显式安装，
+ * 本次只接入编译，不接入主流程调用。 */
 void initHook(void) {
-    /* 幂等：futex.c 懒初始化时会调用；指针已是静态初值，这里无需动作。 */
 }
 
-/* W1 Windows 没有 LD_PRELOAD 式 hook，被 hook 的函数数为 0。 */
 int g_hooked_fncnt = 0;
+static int g_hook_errs = 0;
+static volatile LONG g_hook_hits = 0;
+static volatile LONG g_init_done = 0;
+
+/* ---------------------------------------------------- 原函数（trampoline） */
+typedef SOCKET (WSAAPI *crn_pfn_socket)(int, int, int);
+typedef int    (WSAAPI *crn_pfn_connect)(SOCKET, const struct sockaddr *, int);
+typedef SOCKET (WSAAPI *crn_pfn_accept)(SOCKET, struct sockaddr *, int *);
+typedef int    (WSAAPI *crn_pfn_recv)(SOCKET, char *, int, int);
+typedef int    (WSAAPI *crn_pfn_send)(SOCKET, const char *, int, int);
+typedef int    (WSAAPI *crn_pfn_closesocket)(SOCKET);
+typedef int    (WSAAPI *crn_pfn_ioctlsocket)(SOCKET, long, u_long *);
+typedef int    (__cdecl *crn_pfn_read)(int, void *, unsigned int);
+typedef int    (__cdecl *crn_pfn_write)(int, const void *, unsigned int);
+typedef int    (__cdecl *crn_pfn_close)(int);
+
+static crn_pfn_socket      p_socket      = NULL;
+static crn_pfn_connect     p_connect     = NULL;
+static crn_pfn_accept      p_accept      = NULL;
+static crn_pfn_recv        p_recv        = NULL;
+static crn_pfn_send        p_send        = NULL;
+static crn_pfn_closesocket p_closesocket = NULL;
+static crn_pfn_ioctlsocket p_ioctlsocket = NULL;
+static crn_pfn_read        p__read       = NULL;
+static crn_pfn_write       p__write      = NULL;
+static crn_pfn_close       p__close      = NULL;
+
+/* -------------------------------------------- SOCKET 集合（按低 32 位匹配） */
+#define CRN_WS_MAX 256
+
+typedef struct {
+    volatile uintptr_t sock;    /* 完整 SOCKET；0 表示空槽 */
+    volatile int       user_nb; /* 调用方通过 ioctlsocket 显式设过非阻塞 */
+} crn_wsent;
+
+static crn_wsent g_ws[CRN_WS_MAX];
+static volatile LONG g_ws_lock = 0;
+
+static void ws_lock(void) {
+    while (InterlockedCompareExchange(&g_ws_lock, 1, 0) != 0) { }
+}
+static void ws_unlock(void) {
+    InterlockedExchange(&g_ws_lock, 0);
+}
+
+static void ws_add(SOCKET s) {
+    if (s == INVALID_SOCKET) return;
+    uintptr_t v = (uintptr_t)s;
+    ws_lock();
+    int empty = -1;
+    for (int i = 0; i < CRN_WS_MAX; i++) {
+        if (g_ws[i].sock == v) { ws_unlock(); return; }
+        if (g_ws[i].sock == 0 && empty < 0) empty = i;
+    }
+    if (empty >= 0) { g_ws[empty].sock = v; g_ws[empty].user_nb = 0; }
+    ws_unlock();
+}
+
+static void ws_remove(SOCKET s) {
+    uintptr_t v = (uintptr_t)s;
+    ws_lock();
+    for (int i = 0; i < CRN_WS_MAX; i++) {
+        if (g_ws[i].sock == v) { g_ws[i].sock = 0; g_ws[i].user_nb = 0; break; }
+    }
+    ws_unlock();
+}
+
+static SOCKET ws_find_low(uint32_t low) {
+    SOCKET ret = INVALID_SOCKET;
+    ws_lock();
+    for (int i = 0; i < CRN_WS_MAX; i++) {
+        uintptr_t v = g_ws[i].sock;
+        if (v != 0 && (uint32_t)v == low) { ret = (SOCKET)v; break; }
+    }
+    ws_unlock();
+    return ret;
+}
+
+static int ws_user_nb(SOCKET s) {
+    uintptr_t v = (uintptr_t)s;
+    int nb = 0;
+    ws_lock();
+    for (int i = 0; i < CRN_WS_MAX; i++) {
+        if (g_ws[i].sock == v) { nb = g_ws[i].user_nb; break; }
+    }
+    ws_unlock();
+    return nb;
+}
+
+static void ws_set_user_nb(SOCKET s, int nb) {
+    uintptr_t v = (uintptr_t)s;
+    ws_lock();
+    for (int i = 0; i < CRN_WS_MAX; i++) {
+        if (g_ws[i].sock == v) { g_ws[i].user_nb = nb; break; }
+    }
+    ws_unlock();
+}
+
+static void ws_ensure(SOCKET s) {
+    if (s == INVALID_SOCKET) return;
+    if (ws_find_low((uint32_t)(uintptr_t)s) == s) return;
+    ws_add(s);
+    if (p_ioctlsocket) {
+        u_long one = 1;
+        p_ioctlsocket(s, FIONBIO, &one);
+    }
+}
+
+static void ws_yield(SOCKET s, int ytype) {
+    crn_procer_yield((int64_t)(uintptr_t)s, ytype);
+}
+
+/* ------------------------------------------------------------ ws2_32 detours */
+static SOCKET WSAAPI det_socket(int af, int type, int protocol) {
+    InterlockedIncrement(&g_hook_hits);
+    SOCKET s = p_socket(af, type, protocol);
+    if (s != INVALID_SOCKET && crn_in_procer()) ws_ensure(s);
+    return s;
+}
+
+static int WSAAPI det_connect(SOCKET s, const struct sockaddr *name, int namelen) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_connect(s, name, namelen);
+    ws_ensure(s);
+    if (ws_user_nb(s)) return p_connect(s, name, namelen);
+
+    int rv = p_connect(s, name, namelen);
+    if (rv == 0) return 0;
+    int err = WSAGetLastError();
+    if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS && err != WSAEALREADY)
+        return SOCKET_ERROR;
+
+    for (;;) {
+        ws_yield(s, YIELD_TYPE_CONNECT);
+        int soerr = 0;
+        int slen = (int)sizeof(soerr);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &slen) == SOCKET_ERROR)
+            return SOCKET_ERROR;
+        if (soerr == 0) return 0;
+        if (soerr == WSAEWOULDBLOCK || soerr == WSAEINPROGRESS || soerr == WSAEALREADY)
+            continue;
+        WSASetLastError(soerr);
+        return SOCKET_ERROR;
+    }
+}
+
+static SOCKET WSAAPI det_accept(SOCKET s, struct sockaddr *addr, int *addrlen) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_accept(s, addr, addrlen);
+    ws_ensure(s);
+    if (ws_user_nb(s)) return p_accept(s, addr, addrlen);
+
+    for (;;) {
+        SOCKET rv = p_accept(s, addr, addrlen);
+        if (rv != INVALID_SOCKET) { ws_ensure(rv); return rv; }
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) { ws_yield(s, YIELD_TYPE_ACCEPT); continue; }
+        return INVALID_SOCKET;
+    }
+}
+
+static int det_recv_impl(SOCKET s, char *buf, int len, int flags) {
+    if (!crn_in_procer()) return p_recv(s, buf, len, flags);
+    ws_ensure(s);
+    if (ws_user_nb(s)) return p_recv(s, buf, len, flags);
+
+    for (;;) {
+        int rv = p_recv(s, buf, len, flags);
+        if (rv >= 0) return rv;
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) { ws_yield(s, YIELD_TYPE_RECV); continue; }
+        return SOCKET_ERROR;
+    }
+}
+
+static int det_send_impl(SOCKET s, const char *buf, int len, int flags) {
+    if (!crn_in_procer()) return p_send(s, buf, len, flags);
+    ws_ensure(s);
+    if (ws_user_nb(s)) return p_send(s, buf, len, flags);
+
+    for (;;) {
+        int rv = p_send(s, buf, len, flags);
+        if (rv >= 0) return rv;
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) { ws_yield(s, YIELD_TYPE_SEND); continue; }
+        return SOCKET_ERROR;
+    }
+}
+
+static int WSAAPI det_recv(SOCKET s, char *buf, int len, int flags) {
+    InterlockedIncrement(&g_hook_hits);
+    return det_recv_impl(s, buf, len, flags);
+}
+
+static int WSAAPI det_send(SOCKET s, const char *buf, int len, int flags) {
+    InterlockedIncrement(&g_hook_hits);
+    return det_send_impl(s, buf, len, flags);
+}
+
+static int WSAAPI det_closesocket(SOCKET s) {
+    InterlockedIncrement(&g_hook_hits);
+    ws_remove(s);
+    return p_closesocket(s);
+}
+
+static int WSAAPI det_ioctlsocket(SOCKET s, long cmd, u_long *argp) {
+    InterlockedIncrement(&g_hook_hits);
+    if (cmd == FIONBIO && argp != NULL) ws_set_user_nb(s, *argp != 0);
+    return p_ioctlsocket(s, cmd, argp);
+}
+
+/* ------------------------------------------------------------- UCRT detours */
+static int __cdecl det__read(int fd, void *buf, unsigned int count) {
+    InterlockedIncrement(&g_hook_hits);
+    SOCKET s = ws_find_low((uint32_t)fd);
+    if (s != INVALID_SOCKET && p_recv) {
+        int n = count > 0x7fffffffU ? 0x7fffffff : (int)count;
+        return det_recv_impl(s, (char *)buf, n, 0);
+    }
+    return p__read(fd, buf, count);
+}
+
+static int __cdecl det__write(int fd, const void *buf, unsigned int count) {
+    InterlockedIncrement(&g_hook_hits);
+    SOCKET s = ws_find_low((uint32_t)fd);
+    if (s != INVALID_SOCKET && p_send) {
+        int n = count > 0x7fffffffU ? 0x7fffffff : (int)count;
+        return det_send_impl(s, (const char *)buf, n, 0);
+    }
+    return p__write(fd, buf, count);
+}
+
+static int __cdecl det__close(int fd) {
+    InterlockedIncrement(&g_hook_hits);
+    SOCKET s = ws_find_low((uint32_t)fd);
+    if (s != INVALID_SOCKET && p_closesocket) { ws_remove(s); return p_closesocket(s); }
+    return p__close(fd);
+}
+
+/* ---------------------------------------------------------------- 安装 hook */
+static void crn_try_hook(const wchar_t *mod, const char *name, void *det, void **orig) {
+    if (MH_CreateHookApi(mod, name, det, orig) == MH_OK)
+        g_hooked_fncnt++;
+    else
+        g_hook_errs++;
+}
+
+static void crn_try_hook_crt(const char *name, void *det, void **orig) {
+    MH_STATUS st = MH_CreateHookApi(L"ucrtbase.dll", name, det, orig);
+    if (st != MH_OK) {
+        if (GetModuleHandleW(L"msvcrt.dll") == NULL) LoadLibraryW(L"msvcrt.dll");
+        st = MH_CreateHookApi(L"msvcrt.dll", name, det, orig);
+    }
+    if (st == MH_OK) g_hooked_fncnt++; else g_hook_errs++;
+}
+
+/* 显式安装入口：本次只编译，不在主流程调用。 */
+void crn_win_hook_install(void) {
+    if (InterlockedCompareExchange(&g_init_done, 1, 0) != 0) return;
+
+    if (GetModuleHandleW(L"ws2_32.dll") == NULL) LoadLibraryW(L"ws2_32.dll");
+
+    if (MH_Initialize() != MH_OK) { g_hook_errs++; return; }
+
+    crn_try_hook(L"ws2_32.dll", "socket",      (void *)det_socket,      (void **)&p_socket);
+    crn_try_hook(L"ws2_32.dll", "connect",     (void *)det_connect,     (void **)&p_connect);
+    crn_try_hook(L"ws2_32.dll", "accept",      (void *)det_accept,      (void **)&p_accept);
+    crn_try_hook(L"ws2_32.dll", "recv",        (void *)det_recv,        (void **)&p_recv);
+    crn_try_hook(L"ws2_32.dll", "send",        (void *)det_send,        (void **)&p_send);
+    crn_try_hook(L"ws2_32.dll", "closesocket", (void *)det_closesocket, (void **)&p_closesocket);
+    crn_try_hook(L"ws2_32.dll", "ioctlsocket", (void *)det_ioctlsocket, (void **)&p_ioctlsocket);
+
+    crn_try_hook_crt("_read",  (void *)det__read,  (void **)&p__read);
+    crn_try_hook_crt("_write", (void *)det__write, (void **)&p__write);
+    crn_try_hook_crt("_close", (void *)det__close, (void **)&p__close);
+
+    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) g_hook_errs++;
+}
+
+int crn_win_hook_ready(void) { return g_hooked_fncnt; }
+int crn_win_hook_errs(void)  { return g_hook_errs; }
+long crn_win_hook_hits(void) { return (long)InterlockedCompareExchange(&g_hook_hits, 0, 0); }
+
 int crn_hooked_fncnt(void) { return g_hooked_fncnt; }

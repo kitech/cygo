@@ -401,15 +401,31 @@ fn buildWindows(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     });
     probe.root_module.linkLibrary(crn);
     const vcpkg_lib = b.pathJoin(&.{ vcpkg_prefix, "lib" });
+    // MinHook 来自系统 vcpkg（x64/x86 均已装，x86 的产物后缀是 x32）。
+    // 只接入编译：hook 代码进了静态库，但运行期不安装（initHook 仍 no-op）。
+    const mh_arch = switch (target.result.cpu.arch) {
+        .x86_64 => "x64",
+        .x86 => "x32",
+        else => @panic("unsupported CPU arch for minhook"),
+    };
+    const mh_implib = b.fmt("libminhook.{s}.dll.a", .{mh_arch});
+    const mh_dll = b.fmt("minhook.{s}.dll", .{mh_arch});
     // zig 的 linkSystemLibrary 不认 mingw 的 lib<name>.dll.a 命名，
     // 直接把 vcpkg 的导入库作为对象输入交给链接器。
     for ([_][]const u8{ "libgc.dll.a", "libevent_core.dll.a", "libevent_extra.dll.a" }) |f| {
         probe.root_module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ vcpkg_lib, f }) });
     }
+    probe.root_module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ vcpkg_lib, mh_implib }) });
     probe.root_module.linkSystemLibrary("pthread", .{});
     probe.root_module.linkSystemLibrary("ws2_32", .{});      // WSAStartup
 
     const probe_install = b.addInstallArtifact(probe, .{});
+    const mh_dll_install = b.addInstallFileWithDir(
+        .{ .cwd_relative = b.pathJoin(&.{ vcpkg_prefix, "bin", mh_dll }) },
+        .bin,
+        mh_dll,
+    );
+    probe_install.step.dependOn(&mh_dll_install.step);
     const winprobe_step = b.step("winprobe", "Build the Windows stack grow/shrink/GC/overflow probe");
     winprobe_step.dependOn(&probe_install.step);
 }
