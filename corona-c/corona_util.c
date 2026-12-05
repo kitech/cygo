@@ -72,7 +72,7 @@ void crn_gc_register_altstack_self(void) {
 #endif
 
 /////////// page size
-static size_t crn_pg_ = 0; // init 前不写，init 后只读
+static size_t crn_pgsz_ = 0; // init 前不写，init 后只读
 
 static size_t crn_pagesize_detect(void) {
 #if defined(_WIN32)
@@ -88,6 +88,7 @@ static size_t crn_pagesize_detect(void) {
 # endif
     if (v <= 0) {
         // 精简 libc 可能没有 _SC_PAGESIZE；getpagesize() 是 POSIX 兜底
+        extern int getpagesize(void);
         v = getpagesize();
     }
     return v > 0 ? (size_t)v : (size_t)4096;
@@ -95,11 +96,11 @@ static size_t crn_pagesize_detect(void) {
 }
 
 void crn_pagesize_init(void) {
-    crn_pg_ = crn_pagesize_detect();
+    crn_pgsz_ = crn_pagesize_detect();
 }
 
 size_t crn_pagesize(void) {
-    if (crn_pg_ != 0) { return crn_pg_; }
+    if (crn_pgsz_ != 0) { return crn_pgsz_; }
     // init 之前的兜底：只探测、不缓存，避免多线程首次调用竞争
     return crn_pagesize_detect();
 }

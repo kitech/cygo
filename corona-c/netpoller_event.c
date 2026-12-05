@@ -229,14 +229,14 @@ void netpoller_evwatcher_cb(evutil_socket_t fd, short events, void* arg) {
         event_del(d->evt);
         break;
     default:
-        linfo("wtf fd=%d %d %d\n", fd, d->evtyp, d->ytype);
+        linfo("wtf fd=%" PRId64 " %d %d\n", (int64_t)fd, d->evtyp, d->ytype);
         assert(1==2);
     }
 
     // linfo("before release d=%p\n", d);
     if (d->evtyp == EV_TIMER && fd != -1) {
-        linfo("evwoke ev=%d fd=%d(%d) ytype=%d=%s %p grid=%d, mcid=%d d=%p\n",
-              events, fd, fd, ytype, yield_type_name(ytype), dd, gr->id, gr->mcid, d);
+        linfo("evwoke ev=%d fd=%" PRId64 "(%" PRId64 ") ytype=%d=%s %p grid=%d, mcid=%d d=%p\n",
+              events, (int64_t)fd, (int64_t)fd, ytype, yield_type_name(ytype), dd, gr->id, gr->mcid, d);
         assert(fd == -1);
     }
     // if event_del then event_free, it crash
@@ -256,7 +256,7 @@ extern void crn_pre_gclock_proc(const char* funcname);
 extern void crn_post_gclock_proc(const char* funcname);
 
 static
-void netpoller_readfd(int fd, int ytype, fiber* gr) {
+void netpoller_readfd(evutil_socket_t fd, int ytype, fiber* gr) {
     netpoller* np = gnpl__;
     evdata* d = evdata_new(EV_IO, gr);
     d->grid = gr->id;
@@ -277,7 +277,7 @@ void netpoller_readfd(int fd, int ytype, fiber* gr) {
     if (rv != 0) {
         // [warn] Epoll ADD(8193) on fd 18 failed. Old events were 0; read change was 1 (add); write change was 0 (none); close change was 1 (add): Bad file descriptor
         crn_npreg_undo(gr, d); // 撤销登记（弹出链头）
-        lwarn("add error %d %d %d\n", rv, fd, gr->id);
+        lwarn("add error %d %" PRId64 " %d\n", rv, (int64_t)fd, gr->id);
         event_free(evt);
         evdata_free(d);
         // assert(rv == 0);
@@ -285,14 +285,14 @@ void netpoller_readfd(int fd, int ytype, fiber* gr) {
     }
 
     if (d != nilptr) {
-        linfo("event_add d=%p fd=%d ytype=%d rv=%d\n", d, fd, ytype, rv);
+        linfo("event_add d=%p fd=%" PRId64 " ytype=%d rv=%d\n", d, (int64_t)fd, ytype, rv);
     }
 }
 
 // why hang forever when send?
 // yield fd=13, ytype=10, mcid=5, grid=5
 static
-void netpoller_writefd(int fd, int ytype, fiber* gr) {
+void netpoller_writefd(evutil_socket_t fd, int ytype, fiber* gr) {
     netpoller* np = gnpl__;
     evdata* d = evdata_new(EV_IO, gr);
     d->grid = gr->id;
@@ -311,7 +311,7 @@ void netpoller_writefd(int fd, int ytype, fiber* gr) {
     crn_post_gclock_proc(__func__);
     if (rv != 0) {
         crn_npreg_undo(gr, d); // 撤销登记（弹出链头）
-        lwarn("add error %d %d %d\n", rv, fd, gr->id);
+        lwarn("add error %d %" PRId64 " %d\n", rv, (int64_t)fd, gr->id);
         event_free(evt);
         evdata_free(d);
         // assert(rv == 0);
@@ -494,7 +494,7 @@ void* netpoller_dnsresolv(const char* hostname, int ytype, fiber* gr, struct add
 // when ytype is SLEEP/USLEEP/NANOSLEEP, fd is the nanoseconds
 void netpoller_yieldfd(int64_t fd, int ytype, fiber* gr) {
     if (ytype >= YIELD_TYPE_MAX) {
-        lwarn("wtt %d %d %d\n", ytype, fd, gr->id);
+        lwarn("wtt %d %" PRId64 " %d\n", ytype, (int64_t)fd, gr->id);
     }
     assert(ytype > YIELD_TYPE_NONE);
     assert(ytype < YIELD_TYPE_MAX);
@@ -542,7 +542,7 @@ void netpoller_yieldfd(int64_t fd, int ytype, fiber* gr) {
         break;
     case YIELD_TYPE_CONNECT: case YIELD_TYPE_WRITE: case YIELD_TYPE_WRITEV:
     case YIELD_TYPE_SEND: case YIELD_TYPE_SENDTO: case YIELD_TYPE_SENDMSG:
-        netpoller_writefd(fd, ytype, gr);
+        netpoller_writefd((evutil_socket_t)fd, ytype, gr);
         break;
     // case YIELD_TYPE_READ: case YIELD_TYPE_READV:
     // case YIELD_TYPE_RECV: case YIELD_TYPE_RECVFROM: case YIELD_TYPE_RECVMSG:
@@ -556,7 +556,7 @@ void netpoller_yieldfd(int64_t fd, int ytype, fiber* gr) {
     default:
         // linfo("add reader fd=%d ytype=%d=%s\n", fd, ytype, yield_type_name(ytype));
         assert(fd >= 0);
-        netpoller_readfd(fd, ytype, gr);
+        netpoller_readfd((evutil_socket_t)fd, ytype, gr);
         break;
     }
 
