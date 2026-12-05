@@ -1,4 +1,10 @@
 
+#if defined(_WIN32)
+/* winsock2.h 必须先于 windows.h（libevent/其它头可能拉 windows.h） */
+# include <winsock2.h>
+# include <ws2tcpip.h>      /* struct addrinfo / freeaddrinfo / getaddrinfo */
+#endif
+
 #include <event2/event.h>
 #include <event2/thread.h>
 #include <event2/dns.h>
@@ -8,9 +14,11 @@
 #include <stdint.h>
 #include <inttypes.h>
 #include <string.h>
-#include <netdb.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
+#if !defined(_WIN32)
+# include <netdb.h>
+# include <sys/socket.h>
+# include <netinet/in.h>
+#endif
 
 #include "coronagc.h"
 #include "coronapriv.h"
@@ -47,7 +55,11 @@ static void netpoller_logcb(int severity, const char *msg) {
     lwarn("libevent(%d) %s\n", severity, msg != nilptr ? msg : "");
 }
 void netpoller_use_threads() {
+#if defined(_WIN32)
+    evthread_use_windows_threads();
+#else
     evthread_use_pthreads();
+#endif
     // or evthread_use_windows_threads()
     event_set_mem_functions(crn_gc_malloc, crn_gc_realloc, crn_gc_free);
     event_set_log_callback(netpoller_logcb);
@@ -55,6 +67,17 @@ void netpoller_use_threads() {
 
 netpoller* netpoller_new() {
     assert(gnpl__ == 0);
+#if defined(_WIN32)
+    /* libevent 不初始化 Winsock；Windows backend 走 select()，连 timer-only
+     * 循环也要先 WSAStartup，否则 WSANOTINITIALISED(10093)。 */
+    static int wsa_inited = 0;
+    if (!wsa_inited) {
+        WSADATA wsa;
+        int wr = WSAStartup(MAKEWORD(2, 2), &wsa);
+        assert(wr == 0);
+        wsa_inited = 1;
+    }
+#endif
     netpoller* np = (netpoller*)crn_gc_malloc(sizeof(netpoller));
     pmutex_init(&np->evmu, nilptr);
     np->loop = event_base_new();
@@ -434,7 +457,7 @@ void* netpoller_dnsresolv(const char* hostname, int ytype, fiber* gr, struct add
     d->grid = gr->id;
     d->mcid = gr->mcid;
     d->ytype = ytype;
-    d->fd = (long)hostname; assert(sizeof(long)==sizeof(char*));
+    d->fd = (intptr_t)hostname; assert(sizeof(intptr_t)==sizeof(char*));
     d->out = (void**)addr;
     d->errcode = errcode;
 
