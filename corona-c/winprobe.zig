@@ -83,6 +83,10 @@ extern "ws2_32" fn listen(s: usize, backlog: c_int) callconv(.winapi) c_int;
 extern "ws2_32" fn getsockname(s: usize, name: *SockAddrIn, namelen: *c_int) callconv(.winapi) c_int;
 extern "ws2_32" fn connect(s: usize, name: *const SockAddrIn, namelen: c_int) callconv(.winapi) c_int;
 extern "ws2_32" fn accept(s: usize, name: ?*SockAddrIn, namelen: ?*c_int) callconv(.winapi) usize;
+extern "ws2_32" fn sendto(s: usize, buf: ?*const anyopaque, len: c_int, flags: c_int,
+    to: *const SockAddrIn, tolen: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn recvfrom(s: usize, buf: ?*anyopaque, len: c_int, flags: c_int,
+    from: ?*SockAddrIn, fromlen: ?*c_int) callconv(.winapi) c_int;
 extern "ws2_32" fn closesocket(s: usize) callconv(.winapi) c_int;
 
 // POSIX 名字：mingw 里 read/write/close 链接到 UCRT 的 _read/_write/_close，
@@ -120,7 +124,9 @@ const SNAP_CAP: usize = 64;
 // echo 用例：winsock 常量 + sockaddr_in（Windows 16 字节）
 const AF_INET: c_int = 2;
 const SOCK_STREAM: c_int = 1;
+const SOCK_DGRAM: c_int = 2;
 const IPPROTO_TCP: c_int = 6;
+const IPPROTO_UDP: c_int = 17;
 const INVALID_SOCKET: usize = ~@as(usize, 0);
 
 const SockAddrIn = extern struct {
@@ -332,6 +338,27 @@ fn workerEcho(_: voidptr) callconv(.c) void {
         got += @intCast(r);
     }
     if (!std.mem.eql(u8, buf[0..], out[0..])) { rc = E_ECHO; return; }
+
+    // UDP：sendto/recvfrom 走同一套 SOCKET 集合
+    const usrv = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (usrv == INVALID_SOCKET) { rc = E_ECHO; return; }
+    defer _ = closesocket(usrv);
+    var usa: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    usa.family = @intCast(AF_INET);
+    usa.addr = 0x0100007F;
+    if (bind(usrv, &usa, SA_LEN) != 0) { rc = E_ECHO; return; }
+    var ulen: c_int = SA_LEN;
+    if (getsockname(usrv, &usa, &ulen) != 0) { rc = E_ECHO; return; }
+    const ucli = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (ucli == INVALID_SOCKET) { rc = E_ECHO; return; }
+    defer _ = closesocket(ucli);
+    var udp_out: [5]u8 = .{ 'w', 'o', 'r', 'l', 'd' };
+    if (sendto(ucli, @ptrCast(&udp_out), 5, 0, &usa, SA_LEN) != 5) { rc = E_ECHO; return; }
+    var udp_buf: [5]u8 = undefined;
+    var from: SockAddrIn = undefined;
+    var flen: c_int = SA_LEN;
+    if (recvfrom(usrv, @ptrCast(&udp_buf), 5, 0, &from, &flen) != 5) { rc = E_ECHO; return; }
+    if (!std.mem.eql(u8, udp_buf[0..], udp_out[0..])) { rc = E_ECHO; return; }
 }
 
 // 收集器 fiber：在已注册 GC 的 fiber 线程上跑 stop-world GC。

@@ -41,6 +41,9 @@ typedef int    (WSAAPI *crn_pfn_connect)(SOCKET, const struct sockaddr *, int);
 typedef SOCKET (WSAAPI *crn_pfn_accept)(SOCKET, struct sockaddr *, int *);
 typedef int    (WSAAPI *crn_pfn_recv)(SOCKET, char *, int, int);
 typedef int    (WSAAPI *crn_pfn_send)(SOCKET, const char *, int, int);
+typedef int    (WSAAPI *crn_pfn_recvfrom)(SOCKET, char *, int, int, struct sockaddr *, int *);
+typedef int    (WSAAPI *crn_pfn_sendto)(SOCKET, const char *, int, int, const struct sockaddr *, int);
+typedef int    (WSAAPI *crn_pfn_shutdown)(SOCKET, int);
 typedef int    (WSAAPI *crn_pfn_closesocket)(SOCKET);
 typedef int    (WSAAPI *crn_pfn_ioctlsocket)(SOCKET, long, u_long *);
 typedef int    (__cdecl *crn_pfn_read)(int, void *, unsigned int);
@@ -52,6 +55,9 @@ static crn_pfn_connect     p_connect     = NULL;
 static crn_pfn_accept      p_accept      = NULL;
 static crn_pfn_recv        p_recv        = NULL;
 static crn_pfn_send        p_send        = NULL;
+static crn_pfn_recvfrom    p_recvfrom    = NULL;
+static crn_pfn_sendto      p_sendto      = NULL;
+static crn_pfn_shutdown    p_shutdown    = NULL;
 static crn_pfn_closesocket p_closesocket = NULL;
 static crn_pfn_ioctlsocket p_ioctlsocket = NULL;
 static crn_pfn_read        p__read       = NULL;
@@ -220,6 +226,36 @@ static int det_send_impl(SOCKET s, const char *buf, int len, int flags) {
     }
 }
 
+static int det_recvfrom_impl(SOCKET s, char *buf, int len, int flags,
+                             struct sockaddr *from, int *fromlen) {
+    if (!crn_in_procer()) return p_recvfrom(s, buf, len, flags, from, fromlen);
+    ws_ensure(s);
+    if (ws_user_nb(s)) return p_recvfrom(s, buf, len, flags, from, fromlen);
+
+    for (;;) {
+        int rv = p_recvfrom(s, buf, len, flags, from, fromlen);
+        if (rv >= 0) return rv;
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) { ws_yield(s, YIELD_TYPE_RECVFROM); continue; }
+        return SOCKET_ERROR;
+    }
+}
+
+static int det_sendto_impl(SOCKET s, const char *buf, int len, int flags,
+                           const struct sockaddr *to, int tolen) {
+    if (!crn_in_procer()) return p_sendto(s, buf, len, flags, to, tolen);
+    ws_ensure(s);
+    if (ws_user_nb(s)) return p_sendto(s, buf, len, flags, to, tolen);
+
+    for (;;) {
+        int rv = p_sendto(s, buf, len, flags, to, tolen);
+        if (rv >= 0) return rv;
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) { ws_yield(s, YIELD_TYPE_SENDTO); continue; }
+        return SOCKET_ERROR;
+    }
+}
+
 static int WSAAPI det_recv(SOCKET s, char *buf, int len, int flags) {
     InterlockedIncrement(&g_hook_hits);
     return det_recv_impl(s, buf, len, flags);
@@ -228,6 +264,18 @@ static int WSAAPI det_recv(SOCKET s, char *buf, int len, int flags) {
 static int WSAAPI det_send(SOCKET s, const char *buf, int len, int flags) {
     InterlockedIncrement(&g_hook_hits);
     return det_send_impl(s, buf, len, flags);
+}
+
+static int WSAAPI det_recvfrom(SOCKET s, char *buf, int len, int flags,
+                               struct sockaddr *from, int *fromlen) {
+    InterlockedIncrement(&g_hook_hits);
+    return det_recvfrom_impl(s, buf, len, flags, from, fromlen);
+}
+
+static int WSAAPI det_sendto(SOCKET s, const char *buf, int len, int flags,
+                             const struct sockaddr *to, int tolen) {
+    InterlockedIncrement(&g_hook_hits);
+    return det_sendto_impl(s, buf, len, flags, to, tolen);
 }
 
 static int WSAAPI det_closesocket(SOCKET s) {
@@ -240,6 +288,13 @@ static int WSAAPI det_ioctlsocket(SOCKET s, long cmd, u_long *argp) {
     InterlockedIncrement(&g_hook_hits);
     if (cmd == FIONBIO && argp != NULL) ws_set_user_nb(s, *argp != 0);
     return p_ioctlsocket(s, cmd, argp);
+}
+
+static int WSAAPI det_shutdown(SOCKET s, int how) {
+    InterlockedIncrement(&g_hook_hits);
+    SOCKET real = ws_find_low((uint32_t)(uintptr_t)s);
+    if (real != INVALID_SOCKET) s = real;
+    return p_shutdown(s, how);
 }
 
 /* ------------------------------------------------------------- UCRT detours */
@@ -300,6 +355,9 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "accept",      (void *)det_accept,      (void **)&p_accept);
     crn_try_hook(L"ws2_32.dll", "recv",        (void *)det_recv,        (void **)&p_recv);
     crn_try_hook(L"ws2_32.dll", "send",        (void *)det_send,        (void **)&p_send);
+    crn_try_hook(L"ws2_32.dll", "recvfrom",    (void *)det_recvfrom,    (void **)&p_recvfrom);
+    crn_try_hook(L"ws2_32.dll", "sendto",      (void *)det_sendto,      (void **)&p_sendto);
+    crn_try_hook(L"ws2_32.dll", "shutdown",    (void *)det_shutdown,    (void **)&p_shutdown);
     crn_try_hook(L"ws2_32.dll", "closesocket", (void *)det_closesocket, (void **)&p_closesocket);
     crn_try_hook(L"ws2_32.dll", "ioctlsocket", (void *)det_ioctlsocket, (void **)&p_ioctlsocket);
 
