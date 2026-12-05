@@ -300,6 +300,10 @@ endif()
 if(CRN_IS_ANDROID)
   # bionic: _XOPEN_SOURCE alone hides some declarations; enable default APIs
   set(corona_c_flags "${corona_c_flags}  -D_DEFAULT_SOURCE")
+  # Android 15+ 16KB 页设备要求 ELF LOAD 段 16K 对齐（NDK r27；r28 默认）。
+  # 16K 对齐对 4K 设备无副作用。
+  set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-z,max-page-size=16384")
 endif()
 set(corona_c_flags "${corona_c_flags}  -DLOG_USE_COLOR")
 # set(corona_c_flags "${corona_c_flags} -fstack-usage")

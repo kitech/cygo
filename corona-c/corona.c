@@ -408,6 +408,11 @@ void crn_fiber_new2(fiber*gr, size_t stksz) {
     void *stkptr = nilptr;
     int rv = 0;
 
+    // 初始可用区至少一页并按页向上取整：否则 guard_off 不是页的整数倍，
+    // mprotect 传入非对齐地址会失败（Android 16K 页上 8K 初始栈即如此）。
+    if (usable < guardsize) usable = guardsize;
+    usable = ((usable + guardsize - 1) / guardsize) * guardsize;
+
     gr->guardsize = guardsize;
     gr->libcmalloc = libcmalloc;
     gr->usemmap = usemmap;
