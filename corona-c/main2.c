@@ -70,7 +70,7 @@ static volatile int g_controller_rc = 0;
 enum {
     S1 = 0, S2, S3, S4, S5, S6, S7, S8, S9, S10,
     S11, S12, S13, S14, S15, S16, S17, S18, S19, S20,
-    S21, S22, S23, S24, S25, S26, S27, S28, S_MAX
+    S21, S22, S23, S24, S25, S26, S27, S28, S29, S_MAX
 };
 
 static const char* g_snames[S_MAX] = {
@@ -81,6 +81,7 @@ static const char* g_snames[S_MAX] = {
     "s17_stackprobe","s18_overflow",  "s19_chanofchan","s20_semaphore",
     "s21_fairness",  "s22_closestate","s23_fdcheck",   "s24_epoll",
     "s25_select",    "s26_fileio",    "s27_exit",      "s28_stackshrink",
+    "s29_vla",
 };
 
 static _Atomic int g_iter[S_MAX];
@@ -992,6 +993,37 @@ static void s28(void* arg) {
     leave(S28);
 }
 
+// ------------------------------------------------------- s29 large VLA grow
+static void s29(void* arg) {
+    (void)arg;
+    tick(S29, 0);
+    void* addr = nilptr;
+    size_t size = 0;
+    int rv = crn_fiber_stackaddr_cur(&addr, &size);
+    CHECK(rv == 0, "s29 stackaddr rv=%d", rv);
+    // 取总栈大小一半（约 1M+）；不依赖 CRN_INIT_STACK_SIZE，16K 页也 >= 一页
+    size_t vsz = size / 2;
+    if (vsz < 64 * 1024) vsz = 64 * 1024;
+    linfo("s29 vla size=%lu stack=%p+%lu rv=%d\n",
+          (unsigned long)vsz, addr, (unsigned long)size, rv);
+    // 运行时大小 => 真 VLA；跨多次 yield 存活，检验 GC stop-world 不误缩
+    volatile unsigned char a[vsz];
+    a[0] = 1;
+    a[vsz - 1] = 2;
+    for (size_t i = 0; i < vsz; i += 4096) {
+        a[i] = (unsigned char)(i ^ (i >> 8));
+    }
+    LOOP_WHILE(S29) {
+        tick(S29, 1);
+        a[0] = (unsigned char)(a[0] + 1);
+        a[vsz - 1] = (unsigned char)(a[vsz - 1] + 1);
+        usleep(5 * 1000);
+    }
+    unsigned long sum = (unsigned long)a[0] + (unsigned long)a[vsz - 1];
+    (void)sum;
+    leave(S29);
+}
+
 // ------------------------------------------------------------------ s18 overflow
 static unsigned long s18_recurse(int d) {
     volatile unsigned char pad[1024];
@@ -1264,6 +1296,7 @@ static void* run_scenario(int id) {
     case S21: return s21; case S22: return s22; case S23: return s23;
     case S24: return s24; case S25: return s25; case S26: return s26;
     case S28: return s28;
+    case S29: return s29;
     default: return 0;
     }
 }
@@ -1357,7 +1390,7 @@ static int env_i(const char* name, int def) {
 }
 
 static int scenario_selected(const char* name) {
-    const char* sel = getenv("CRN2_SCENARIOS");
+    const char* sel = getenv("CRN2_CASES");
     if (!sel || !*sel) return 1;
     // match either "s5" or full name
     const char* p = sel;

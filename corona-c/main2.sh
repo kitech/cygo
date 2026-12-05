@@ -227,7 +227,7 @@ with_timeout() {            # with_timeout <name> <sec> <cmd...>  -> 124 on time
 if [ "$MODE" = "bt-selftest" ]; then
     say "=== bt-selftest ==="
     # BT_SELFTEST_CMD 可换成真实目标，例如：
-    #   BT_SELFTEST_CMD='CRN2_PTRACE=1 CRN2_SECONDS=600 CRN2_SCENARIOS=s1 exec ./zig-out/bin/corona2'
+    #   BT_SELFTEST_CMD='CRN2_PTRACE=1 CRN2_SECONDS=600 CRN2_CASES=s1 exec ./zig-out/bin/corona2'
     if [ -n "${BT_SELFTEST_CMD:-}" ]; then
         with_timeout selftest 5 sh -c "$BT_SELFTEST_CMD" >"$LOG_DIR/selftest.log" 2>&1
     else
@@ -275,13 +275,13 @@ say "BIN: $BIN"
 say "forensics: gdb=$(command -v gdb 2>/dev/null || echo none) pgrep=$(command -v pgrep 2>/dev/null || echo none) ptrace_scope=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo n/a)"
 
 # 1) 冒烟
-run smoke 50 120 env CRN2_SECONDS=45 CRN2_SCENARIOS=s1,s2,s4,s5,s6 "$BIN"
+run smoke 50 120 env CRN2_SECONDS=45 CRN2_CASES=s1,s2,s4,s5,s6 "$BIN"
 
 # 2) 场景过滤：close 状态机 + select 公平性
-run filter 50 120 env CRN2_SECONDS=45 CRN2_SCENARIOS=s5,s21,s22 "$BIN"
+run filter 50 120 env CRN2_SECONDS=45 CRN2_CASES=s5,s21,s22 "$BIN"
 
 # 3) 栈探针
-run deep 65 300 env CRN2_DEEP=1 CRN2_SECONDS=60 CRN2_SCENARIOS=s17 "$BIN"
+run deep 65 300 env CRN2_DEEP=1 CRN2_SECONDS=60 CRN2_CASES=s17 "$BIN"
 
 if [ "$MODE" = "quick" ]; then
     say ""
@@ -295,9 +295,9 @@ run full 120 240 env CRN2_SECONDS=90 "$BIN"
 # 4) 蓄意栈溢出：期望 rc!=0 且日志含 SO- 标记（handler 生效）
 say ""
 say "=== overflow ===（est ~$(fmt_dur 10)，timeout 60s）"
-say "CMD: env CRN2_OVERFLOW=1 CRN2_SCENARIOS=s18 $BIN"
+say "CMD: env CRN2_OVERFLOW=1 CRN2_CASES=s18 $BIN"
 t0=$(date +%s)
-with_timeout overflow 60 env CRN2_OVERFLOW=1 CRN2_SCENARIOS=s18 "$BIN" >"$LOG_DIR/overflow.log" 2>&1
+with_timeout overflow 60 env CRN2_OVERFLOW=1 CRN2_CASES=s18 "$BIN" >"$LOG_DIR/overflow.log" 2>&1
 rc=$?
 if [ $rc -ne 0 ] && [ $rc -ne 124 ] && grep -q "^SO-" "$LOG_DIR/overflow.log"; then
     say "PASS overflow（handler captured SO- markers，rc=${rc}，实际 $(fmt_dur $(( $(date +%s) - t0 )))）"
@@ -308,11 +308,11 @@ else
 fi
 
 # 5) DNS（默认执行；本地名必须解析，真实域名失败只 WARN）
-run dns 50 120 env CRN2_SECONDS=45 CRN2_SCENARIOS=s10 "$BIN"
+run dns 50 120 env CRN2_SECONDS=45 CRN2_CASES=s10 "$BIN"
 
 # 6) fd 巡检（Linux）
 if [ -d /proc/self/fd ]; then
-    run fdcheck 50 120 env CRN2_SECONDS=45 CRN2_SCENARIOS=s23 "$BIN"
+    run fdcheck 50 120 env CRN2_SECONDS=45 CRN2_CASES=s23 "$BIN"
 else
     skip_if fdcheck "not linux"
 fi
@@ -320,7 +320,7 @@ fi
 # 7) valgrind（有则跑短场景）
 if command -v valgrind >/dev/null 2>&1; then
     run valgrind 180 600 valgrind --leak-check=full --error-exitcode=99 \
-        env CRN2_SECONDS=60 CRN2_SCENARIOS=s1,s5 "$BIN"
+        env CRN2_SECONDS=60 CRN2_CASES=s1,s5 "$BIN"
 else
     skip_if valgrind "valgrind not installed"
 fi

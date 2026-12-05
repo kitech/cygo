@@ -21,7 +21,7 @@ cd corona-c && zig build run2         # 直接运行（默认参数）
 |---|---|---|
 | `CRN2_SECONDS` | 3600 | 总运行时长（秒）|
 | `CRN2_SEED` | time() | 随机种子（复现用）|
-| `CRN2_SCENARIOS` | 全部 | 逗号分隔，如 `s1,s5,s21`（也接受完整名 `s5_closestorm`）|
+| `CRN2_CASES` | 全部 | 逗号分隔，如 `s1,s5,s21`（也接受完整名 `s5_closestorm`）|
 | `CRN2_STATS_SEC` | 30 | 统计输出间隔 |
 | `CRN2_DNS` | 1 | DNS 场景（s10）默认开启；设为 0 可关闭 |
 | `CRN2_DEEP` | 0 | 深递归栈探针（s17 加深）|
@@ -69,7 +69,7 @@ cmake -B build && cmake --build build --target corona2
 cd corona-c && zig build corona2
 
 # 1) 短跑冒烟（60s，核心场景，适合每次改动后）
-CRN2_SECONDS=60 CRN2_SCENARIOS=s1,s2,s4,s5,s6 ./build/corona2
+CRN2_SECONDS=60 CRN2_CASES=s1,s2,s4,s5,s6 ./build/corona2
 
 # 2) 全量长跑（30 分钟）
 CRN2_SECONDS=1800 ./build/corona2
@@ -85,10 +85,10 @@ CRN2_SECONDS=3600 ./corona2
 #        thread apply all bt / register read
 
 # 5) 恶意栈溢出取证（验证 altstack handler 能否抓到现场）
-CRN2_OVERFLOW=1 CRN2_SCENARIOS=s18 ./corona2
+CRN2_OVERFLOW=1 CRN2_CASES=s18 ./corona2
 
 # 6) 场景过滤：只跑 select 公平性 / close 状态机
-CRN2_SECONDS=300 CRN2_SCENARIOS=s5,s21 ./corona2
+CRN2_SECONDS=300 CRN2_CASES=s5,s21 ./corona2
 
 # 7) 稳定性辅助
 CRN2_SECONDS=900 CRN2_STATS_SEC=10 ./corona2 | tee soak.log
@@ -96,7 +96,7 @@ grep -E "STALL|LEAK|FAIL|panic" soak.log
 
 # 8) 内存/泄漏巡检（Linux）
 valgrind --leak-check=full --error-exitcode=99 \
-  env CRN2_SECONDS=120 CRN2_SCENARIOS=s1,s5 ./corona2
+  env CRN2_SECONDS=120 CRN2_CASES=s1,s5 ./corona2
 
 # 9) 长跑后统计趋势（脚本化建议）
 grep "^STATS" soak.log | awk '{print $2, $5, $6}'   # 时间戳 / fiber_totcnt / fiber_totmem
