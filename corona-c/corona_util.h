@@ -12,11 +12,16 @@
 # include <signal.h>
 /* 把 GC suspend/restart 信号加入 sa_mask（不屏蔽 SIGSEGV/SIGBUS）。 */
 void crn_fault_mask_add(sigset_t* set);
-/* 给 GC restart 信号加 SA_ONSTACK：SP 落在 guard page 附近时内核无法在
- * 原栈建 signal frame，会 force_sig(SIGSEGV, SI_KERNEL, addr=0)；改由备用栈
- * 建 frame。不能给 suspend 加：BDWGC 会把停在 altstack 的线程只扫 altstack，
- * 漏掉真实栈的根。 */
-void crn_gc_restart_onstack(void);
+/* 给 GC suspend/restart 信号都加 SA_ONSTACK：SP 落在 guard page 附近时
+ * 内核无法在原栈建 signal frame，会 force_sig(SIGSEGV, SI_KERNEL, addr=0)。
+ * 代价是 BDWGC 会把停在 altstack 的线程只扫 altstack，因此调用方必须在
+ * crn_gc_push_other_roots1 里显式 push fiber/机器栈（见 corona.c）。 */
+void crn_gc_signals_onstack(void);
+/* 把当前线程的真实 sigaltstack 与普通栈报告给 BDWGC。线程若被 GC 停止
+ * 信号停在 altstack 上，BDWGC 会只扫 altstack；若未注册，则会把
+ * [altstack_sp, stack_end) 当作一条超长栈扫描（跨 libc/vvar 等映射导致
+ * 崩溃）。注意 Linux 版 BDWGC 仍不会扫描普通栈，调用方需另行显式 push。 */
+void crn_gc_register_altstack_self(void);
 #endif
 
 #ifdef __APPLE__

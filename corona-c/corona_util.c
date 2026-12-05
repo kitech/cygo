@@ -37,14 +37,31 @@ void crn_fault_mask_add(sigset_t* set) {
     if (sus > 0) sigaddset(set, sus);
     if (rst > 0 && rst != sus) sigaddset(set, rst);
 }
-void crn_gc_restart_onstack(void) {
-    int sig = GC_get_thr_restart_signal();
-    if (sig <= 0) return;
-    struct sigaction sa;
-    if (sigaction(sig, NULL, &sa) != 0) return;
-    if (sa.sa_flags & SA_ONSTACK) return;
-    sa.sa_flags |= SA_ONSTACK;
-    (void)sigaction(sig, &sa, 0);
+void crn_gc_signals_onstack(void) {
+    int sigs[2];
+    sigs[0] = GC_get_suspend_signal();
+    sigs[1] = GC_get_thr_restart_signal();
+    for (int i = 0; i < 2; i++) {
+        int sig = sigs[i];
+        if (sig <= 0) continue;
+        struct sigaction sa;
+        if (sigaction(sig, NULL, &sa) != 0) continue;
+        if (sa.sa_flags & SA_ONSTACK) continue;
+        sa.sa_flags |= SA_ONSTACK;
+        (void)sigaction(sig, &sa, 0);
+    }
+}
+
+void crn_gc_register_altstack_self(void) {
+    void* stk = 0; size_t stksz = 0;
+    if (thread_getstack(pthread_self(), &stk, &stksz) != 0) return;
+    stack_t ss;
+    memset(&ss, 0, sizeof(ss));
+    void* alt = 0; size_t altsz = 0;
+    if (sigaltstack(NULL, &ss) == 0 && (ss.ss_flags & SS_DISABLE) == 0) {
+        alt = ss.ss_sp; altsz = ss.ss_size;
+    }
+    GC_register_altstack(stk, stksz, alt, altsz);
 }
 #endif
 
