@@ -189,22 +189,24 @@ if(CRN_STACK_CLASH)
 endif()
 message(STATUS "corona: c3 stack flags: ${C3_STACK_FLAGS}")
 set(C3_DEMO_SRC ${mydir}/corona-c/c3src/corona_c3.c3)
-set(C3_DEMO_LIBNAME crn_c3_demo)
-set(C3_DEMO_LIB ${CMAKE_CURRENT_BINARY_DIR}/${C3_DEMO_LIBNAME}.a)
-set(C3_LIBS "")
+set(C3_DEMO_OBJNAME crn_c3_demo)
+set(C3_DEMO_OBJ ${CMAKE_CURRENT_BINARY_DIR}/${C3_DEMO_OBJNAME}.o)
+set(C3_OBJS "")
 
 if(C3_EXECUTABLE)
   add_custom_command(
-    OUTPUT  ${C3_DEMO_LIB}
-    COMMAND ${C3_EXECUTABLE} static-lib --reloc=pic
+    OUTPUT  ${C3_DEMO_OBJ}
+    COMMAND ${C3_EXECUTABLE} compile-only --reloc=pic
             ${C3_STACK_FLAGS}
-            -o ${CMAKE_CURRENT_BINARY_DIR}/${C3_DEMO_LIBNAME}
+            --obj --single-module=yes
+            -o ${C3_DEMO_OBJ}
             ${C3_DEMO_SRC}
     DEPENDS ${C3_DEMO_SRC}
-    COMMENT "c3c static-lib corona-c/c3src/corona_c3.c3"
+    COMMENT "c3c compile-only corona-c/c3src/corona_c3.c3 -> .o"
     VERBATIM)
-  add_custom_target(crn_c3_demo_target DEPENDS ${C3_DEMO_LIB})
-  set(C3_LIBS ${C3_DEMO_LIB})
+  add_custom_target(crn_c3_demo_target DEPENDS ${C3_DEMO_OBJ})
+  set_source_files_properties(${C3_DEMO_OBJ} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+  set(C3_OBJS ${C3_DEMO_OBJ})
 else()
   message(WARNING "c3c not found: c3src demos are omitted from libcrn")
 endif()
@@ -218,14 +220,12 @@ add_library(crn_objlib OBJECT  ${corona_c_srcs}
 # shared libraries need PIC
 set_property(TARGET crn_objlib PROPERTY POSITION_INDEPENDENT_CODE 1)
 
-add_library(crn_st STATIC $<TARGET_OBJECTS:crn_objlib> ${ZIG_OBJS})
-add_library(crn_sh SHARED $<TARGET_OBJECTS:crn_objlib> ${ZIG_OBJS})
+add_library(crn_st STATIC $<TARGET_OBJECTS:crn_objlib> ${C3_OBJS} ${ZIG_OBJS})
+add_library(crn_sh SHARED $<TARGET_OBJECTS:crn_objlib> ${C3_OBJS} ${ZIG_OBJS})
 if(C3_EXECUTABLE)
   add_dependencies(crn_st crn_c3_demo_target)
   add_dependencies(crn_sh crn_c3_demo_target)
 endif()
-target_link_libraries(crn_st ${C3_LIBS})
-target_link_libraries(crn_sh ${C3_LIBS})
 set_target_properties(crn_st PROPERTIES OUTPUT_NAME crn)
 set_target_properties(crn_sh PROPERTIES OUTPUT_NAME crn)
 target_link_libraries(crn_sh cxrt)
