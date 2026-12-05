@@ -48,6 +48,7 @@
 // pthread_getattr_np（原因见 gcsp_corrector.c 的注释）。
 static void crn_sp_cache_self();
 static void crn_fault_detect_init(void);
+static void crn_fault_detect_verify(void);
 static void crn_fault_altstack_install(void);
 
 // 初始可用 8K；最大可用 2M；总 VA = MAX + 2 页
@@ -448,6 +449,7 @@ static grstate crn_fiber_getstate(fiber* gr) {
 }
 // alloc stack and context
 void crn_fiber_new2(fiber*gr, size_t stksz) {
+    crn_fault_detect_verify();
     int usemmap = 1; // when usemmap, virtual alloc, stksz is will be modified
     int libcmalloc = 0;
     size_t guardsize = crn_pagesize();
@@ -1174,6 +1176,7 @@ static __thread machine* gcurmcobj = 0; // thread local
 
 // ---- fiber guard page overflow detection ----
 static __thread int crn_in_fault_handler = 0;
+static __thread int crn_fault_skip = 0;
 static int crn_fault_detect_installed = 0;
 
 #if defined(_WIN32)
@@ -1239,6 +1242,18 @@ static void crn_fault_chain(int sig, siginfo_t* si, void* uctx,
     _exit(72);
 }
 
+/* BDWGC 停世界用 suspend/restart 信号；grow 期间它们被 sa_mask 屏蔽而
+ * 处于 pending。这里检测是否 pending，用于“先让 GC 完成、再 grow”。 */
+static int crn_gc_sig_pending(void) {
+    sigset_t pend;
+    if (sigpending(&pend) != 0) return 0;
+    int s = GC_get_suspend_signal();
+    int r = GC_get_thr_restart_signal();
+    if (s > 0 && sigismember(&pend, s) == 1) return 1;
+    if (r > 0 && sigismember(&pend, r) == 1) return 1;
+    return 0;
+}
+
 static void crn_fault_detect_handler(int sig, siginfo_t* si, void* uctx) {
     if (crn_in_fault_handler) { _exit(71); }
     crn_in_fault_handler = 1;
@@ -1249,6 +1264,16 @@ static void crn_fault_detect_handler(int sig, siginfo_t* si, void* uctx) {
     if (gr != nilptr && addr != nilptr &&
         addr >= (void*)gr->stkptr &&
         addr < (void*)((char*)gr->stkptr + gr->stksz)) {
+        /* BDWGC 停世界进行中（suspend/restart 信号 pending）：先不 grow，
+         * 直接返回。handler 返回后信号掩码恢复，pending 的停世界信号被
+         * 投递，GC 先完成；fault 重试时再 grow。这样既不长期屏蔽 GC 信号
+         * （避免 GC 超时），也不在停世界期间 grow。 */
+        if (crn_gc_sig_pending() && crn_fault_skip < 8) {
+            crn_fault_skip++;
+            crn_in_fault_handler = 0;
+            return;
+        }
+        crn_fault_skip = 0;
         if (crn_stack_try_grow(gr, addr)) {
             crn_in_fault_handler = 0;
             return;
@@ -1292,6 +1317,38 @@ static void crn_fault_detect_init(void) {
 #ifdef SIGBUS
     sigaction(SIGBUS, &sa, &crn_old_bus_sa);
 #endif
+#endif
+}
+
+/* 外部（app/TCC 等）可能在 corona 之后覆盖 SIGSEGV 处理器；被覆盖后
+ * grow 不会再被调用。这里检测并 lwarn 一次，提示 grow 已失效。 */
+static void crn_fault_detect_verify(void) {
+#if defined(_WIN32)
+    return;
+#else
+    static int warned = 0;
+    if (!crn_fault_detect_installed) return;
+    struct sigaction cur;
+    if (sigaction(SIGSEGV, NULL, &cur) != 0) return;
+    void* want = (void*)crn_fault_detect_handler;
+    void* got = (cur.sa_flags & SA_SIGINFO) ? (void*)cur.sa_sigaction
+                                            : (void*)cur.sa_handler;
+    if (got == want) return;
+    if (!warned) {
+        warned = 1;
+        lwarn("SIGSEGV handler overridden: current=%p expected=%p; "
+              "save previous and re-install corona handler\n", got, want);
+    }
+    /* 保存覆盖者（如 TCC sig_error）作为 chain 目标，再重装 corona 的处理器；
+     * 真崩溃时 crn_fault_chain 会调用它，保留其回溯。 */
+    crn_old_segv_sa = cur;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = crn_fault_detect_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    crn_fault_mask_add(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
 #endif
 }
 
