@@ -219,4 +219,20 @@ void crn_logunlock();
 void crn_pagesize_init(void);
 size_t crn_pagesize(void);
 
+/* 栈 VA 平台层（两分支语义一致，供 corona.c 的 grow/shrink/分配使用）：
+ *   reserve  : 整段保留为不可访问（Win MEM_RESERVE+PAGE_NOACCESS / POSIX mmap PROT_NONE）
+ *   commit   : 提交一段为可读写（Win MEM_COMMIT+PAGE_READWRITE / POSIX mprotect RW）
+ *   decommit : 退回不可访问（Win MEM_DECOMMIT / POSIX madvise + mprotect NONE）
+ *   release  : 整段归还（Win MEM_RELEASE / POSIX munmap）
+ * 返回 0 表示成功、非 0 表示失败（reserve 返回 NULL 表示失败）。 */
+void* crn_valloc_reserve(size_t size);
+int   crn_valloc_commit(void* addr, size_t len);
+int   crn_valloc_decommit(void* addr, size_t len);
+void  crn_valloc_release(void* addr, size_t size);
+
+/* 无分配、可在信号/VEH/GC 停世界路径使用的 stderr 写入。 */
+void crn_write_stderr(const void* buf, size_t len);
+/* 让出当前线程时间片（Win SwitchToThread / POSIX sched_yield）。 */
+void crn_fiber_yield(void);
+
 #endif

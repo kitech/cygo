@@ -10,6 +10,8 @@
 #if !defined(_WIN32)
 #include <sys/param.h>
 #include <sys/syscall.h>
+#include <sys/mman.h>
+#include <sched.h>
 #if defined(__FreeBSD__)
 # include <sys/thr.h>
 #elif defined(__NetBSD__)
@@ -101,6 +103,57 @@ size_t crn_pagesize(void) {
     // init 之前的兜底：只探测、不缓存，避免多线程首次调用竞争
     return crn_pagesize_detect();
 }
+
+/////////// stack VA / thread platform layer
+#if defined(_WIN32)
+void* crn_valloc_reserve(size_t size) {
+    return VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_NOACCESS);
+}
+int crn_valloc_commit(void* addr, size_t len) {
+    return VirtualAlloc(addr, len, MEM_COMMIT, PAGE_READWRITE) ? 0 : -1;
+}
+int crn_valloc_decommit(void* addr, size_t len) {
+    return VirtualFree(addr, len, MEM_DECOMMIT) ? 0 : -1;
+}
+void crn_valloc_release(void* addr, size_t size) {
+    (void)size;
+    VirtualFree(addr, 0, MEM_RELEASE);
+}
+void crn_write_stderr(const void* buf, size_t len) {
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD n = 0;
+    if (h == NULL || h == INVALID_HANDLE_VALUE) return;
+    WriteFile(h, buf, (DWORD)len, &n, NULL);
+}
+void crn_fiber_yield(void) {
+    SwitchToThread();
+}
+#else
+void* crn_valloc_reserve(size_t size) {
+    void* p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+int crn_valloc_commit(void* addr, size_t len) {
+    return mprotect(addr, len, PROT_READ | PROT_WRITE);
+}
+int crn_valloc_decommit(void* addr, size_t len) {
+# if defined(__APPLE__) && defined(MADV_FREE)
+    (void)madvise(addr, len, MADV_FREE);
+# elif defined(MADV_DONTNEED)
+    (void)madvise(addr, len, MADV_DONTNEED);
+# endif
+    return mprotect(addr, len, PROT_NONE);
+}
+void crn_valloc_release(void* addr, size_t size) {
+    (void)munmap(addr, size);
+}
+void crn_write_stderr(const void* buf, size_t len) {
+    (void)!write(STDERR_FILENO, buf, len);
+}
+void crn_fiber_yield(void) {
+    sched_yield();
+}
+#endif
 
 /////////// stack utils
 #define NUM_DEADBEEF 0xDEADBEEF
