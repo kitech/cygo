@@ -14,6 +14,7 @@
 //!   wsa       fiber 内用 WSASocketA/W + WSAConnect/WSAAccept + WSASend/WSARecv/WSASendTo/WSARecvFrom/WSASendMsg 回环
 //!   sleep     fiber 内 usleep 期间进入 waiting，证明 Sleep 被 hook 成交替让出
 //!   evselect  WSAEventSelect 隐式非阻塞后，同步 recv 立即返回 WSAEWOULDBLOCK
+//!   crtfd     fiber 内 _open_osfhandle/_dup/_dup2 包装 socket，read/write/close 透明回环
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
 //!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
 //!
@@ -134,6 +135,9 @@ extern "ws2_32" fn WSACloseEvent(hEvent: ?*anyopaque) callconv(.winapi) c_int;
 extern "c" fn read(fd: c_int, buf: ?*anyopaque, count: c_uint) c_int;
 extern "c" fn write(fd: c_int, buf: ?*const anyopaque, count: c_uint) c_int;
 extern "c" fn close(fd: c_int) c_int;
+extern "c" fn _open_osfhandle(handle: isize, flags: c_int) c_int;
+extern "c" fn _dup(fd: c_int) c_int;
+extern "c" fn _dup2(fd: c_int, fd2: c_int) c_int;
 
 extern fn crn_win_hook_ready() c_int;
 extern fn crn_win_hook_errs() c_int;
@@ -162,6 +166,7 @@ const E_MULTIFD: u32 = 5;
 const E_WSA: u32 = 6;
 const E_SLEEP: u32 = 7;
 const E_EVSELECT: u32 = 8;
+const E_CRTFD: u32 = 9;
 
 const SNAP_CAP: usize = 64;
 
@@ -174,6 +179,10 @@ const IPPROTO_UDP: c_int = 17;
 const WSAEWOULDBLOCK: c_int = 10035;
 const FD_READ: c_long = 0x01;
 const INVALID_SOCKET: usize = ~@as(usize, 0);
+
+// UCRT _open_osfhandle flags（<fcntl.h>）
+const O_RDWR: c_int = 0x0002;
+const O_BINARY: c_int = 0x8000;
 
 const SockAddrIn = extern struct {
     family: u16,
@@ -883,6 +892,100 @@ fn caseEvSelect() void {
     std.debug.print("WINPROBE evselect: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
 }
 
+fn workerCrtFd(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    // 建一对已连接的 TCP socket。
+    const listener = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, 0);
+    if (listener == INVALID_SOCKET) { rc = E_CRTFD; return; }
+    defer _ = closesocket(listener);
+    var sa: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    sa.family = @intCast(AF_INET);
+    sa.addr = 0x0100007F;
+    if (bind(listener, &sa, SA_LEN) != 0) { rc = E_CRTFD; return; }
+    if (listen(listener, 1) != 0) { rc = E_CRTFD; return; }
+    var slen: c_int = SA_LEN;
+    if (getsockname(listener, &sa, &slen) != 0) { rc = E_CRTFD; return; }
+
+    const client = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, 0);
+    if (client == INVALID_SOCKET) { rc = E_CRTFD; return; }
+    if (connect(client, &sa, SA_LEN) != 0) { rc = E_CRTFD; return; }
+    const accepted = accept(listener, null, null);
+    if (accepted == INVALID_SOCKET) { rc = E_CRTFD; return; }
+
+    // 句柄所有权转给 CRT fd，由 close(cfd)/close(d2) 回收，故此处不再 closesocket。
+    const cfd = _open_osfhandle(@as(isize, @bitCast(client)), O_RDWR | O_BINARY);
+    if (cfd < 0) { rc = E_CRTFD; return; }
+    const afd = _open_osfhandle(@as(isize, @bitCast(accepted)), O_RDWR | O_BINARY);
+    if (afd < 0) { _ = close(cfd); rc = E_CRTFD; return; }
+
+    // write(cfd) -> read(afd)
+    const out: [5]u8 = .{ 'c', 'r', 't', 'f', 'd' };
+    if (write(cfd, @ptrCast(&out), 5) != 5) { rc = E_CRTFD; return; }
+    var in: [5]u8 = undefined;
+    var got: usize = 0;
+    while (got < 5) {
+        const p: *anyopaque = @ptrCast(&in[got]);
+        const r = read(afd, p, @intCast(5 - got));
+        if (r <= 0) { rc = E_CRTFD; return; }
+        got += @intCast(r);
+    }
+    if (!std.mem.eql(u8, in[0..], out[0..])) { rc = E_CRTFD; return; }
+
+    // _dup：新 fd 仍指向 client
+    const d = _dup(cfd);
+    if (d < 0) { rc = E_CRTFD; return; }
+    const out2: [5]u8 = .{ 'd', 'u', 'p', 'f', 'd' };
+    if (write(d, @ptrCast(&out2), 5) != 5) { rc = E_CRTFD; return; }
+    var in2: [5]u8 = undefined;
+    var got2: usize = 0;
+    while (got2 < 5) {
+        const p: *anyopaque = @ptrCast(&in2[got2]);
+        const r = read(afd, p, @intCast(5 - got2));
+        if (r <= 0) { rc = E_CRTFD; return; }
+        got2 += @intCast(r);
+    }
+    if (!std.mem.eql(u8, in2[0..], out2[0..])) { rc = E_CRTFD; return; }
+
+    // _dup2：把 afd 复制到 d2 后再从 d2 读
+    const d2 = _dup(afd);
+    if (d2 < 0) { rc = E_CRTFD; return; }
+    if (_dup2(afd, d2) < 0) { rc = E_CRTFD; return; }
+    const out3: [5]u8 = .{ 'd', 'u', 'p', '2', 'x' };
+    if (write(cfd, @ptrCast(&out3), 5) != 5) { rc = E_CRTFD; return; }
+    var in3: [5]u8 = undefined;
+    var got3: usize = 0;
+    while (got3 < 5) {
+        const p: *anyopaque = @ptrCast(&in3[got3]);
+        const r = read(d2, p, @intCast(5 - got3));
+        if (r <= 0) { rc = E_CRTFD; return; }
+        got3 += @intCast(r);
+    }
+    if (!std.mem.eql(u8, in3[0..], out3[0..])) { rc = E_CRTFD; return; }
+
+    // 每个底层 socket 只 close 一个 fd（CRT dup 共享同一 HANDLE，避免二次关闭）
+    _ = close(d2);
+    _ = close(cfd);
+}
+
+fn caseCrtFd() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    if (ready < 31) die("CRT fd hook 未装齐 (hooks={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    _ = postWorker(workerCrtFd, 0);
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("crtfd worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("crtfd 校验失败 code={d}", .{st});
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE crtfd: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
 fn caseOverflow() noreturn {
     std.debug.print("WINPROBE overflow: 期望进程退出码 70\n", .{});
     _ = postWorker(workerOverflow, OVF_STK);
@@ -928,6 +1031,8 @@ pub fn main() void {
         caseSleep();
     } else if (std.mem.eql(u8, name, "evselect")) {
         caseEvSelect();
+    } else if (std.mem.eql(u8, name, "crtfd")) {
+        caseCrtFd();
     } else if (std.mem.eql(u8, name, "overflow")) {
         caseOverflow();
     } else if (std.mem.eql(u8, name, "all")) {
@@ -937,7 +1042,7 @@ pub fn main() void {
         std.debug.print("WINPROBE: grow/shrink/gc PASS；开始 overflow\n", .{});
         caseOverflow();
     } else {
-        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|sleep|evselect|overflow|all）", .{name});
+        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|sleep|evselect|crtfd|overflow|all）", .{name});
     }
 
     std.debug.print("WINPROBE: PASS ({s})\n", .{name});

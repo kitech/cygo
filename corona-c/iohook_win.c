@@ -51,6 +51,9 @@ typedef int    (WSAAPI *crn_pfn_ioctlsocket)(SOCKET, long, u_long *);
 typedef int    (__cdecl *crn_pfn_read)(int, void *, unsigned int);
 typedef int    (__cdecl *crn_pfn_write)(int, const void *, unsigned int);
 typedef int    (__cdecl *crn_pfn_close)(int);
+typedef int    (__cdecl *crn_pfn_open_osfhandle)(intptr_t, int);
+typedef int    (__cdecl *crn_pfn_dup)(int);
+typedef int    (__cdecl *crn_pfn_dup2)(int, int);
 typedef int    (WSAAPI *crn_pfn_select)(int, fd_set *, fd_set *, fd_set *, const struct timeval *);
 typedef int    (WSAAPI *crn_pfn_wsapoll)(WSAPOLLFD *, ULONG, INT);
 typedef SOCKET (WSAAPI *crn_pfn_wsasocketa)(int, int, int, LPWSAPROTOCOL_INFOA, GROUP, DWORD);
@@ -93,6 +96,9 @@ static crn_pfn_wsaasyncselect   p_wsaasyncselect   = NULL;
 static crn_pfn_read        p__read       = NULL;
 static crn_pfn_write       p__write      = NULL;
 static crn_pfn_close       p__close      = NULL;
+static crn_pfn_open_osfhandle p__open_osfhandle = NULL;
+static crn_pfn_dup         p__dup        = NULL;
+static crn_pfn_dup2        p__dup2       = NULL;
 
 /* -------------------------------------------- SOCKET 集合（按低 32 位匹配） */
 #define CRN_WS_MAX 256
@@ -688,9 +694,67 @@ static int WSAAPI det_wsaasyncselect(SOCKET s, HWND hWnd, u_int wMsg, long lEven
 }
 
 /* ------------------------------------------------------------- UCRT detours */
+
+/* ------------------------------------------------------------------
+ * CRT fd → SOCKET 映射：_open_osfhandle 出来的 fd 是 CRT 表里的序号，
+ * 不再等于 SOCKET 低位；用它把 read/write/close 重新路由回 socket。
+ * ------------------------------------------------------------------ */
+typedef struct {
+    int       fd;    /* -1 表示空槽 */
+    uintptr_t sock;
+} crn_fdent;
+
+static crn_fdent g_crtfd[CRN_WS_MAX];
+static volatile LONG g_fd_lock = 0;
+
+static void fd_lock(void) {
+    while (InterlockedCompareExchange(&g_fd_lock, 1, 0) != 0) { }
+}
+static void fd_unlock(void) {
+    InterlockedExchange(&g_fd_lock, 0);
+}
+
+static void fdent_set(int fd, SOCKET s) {
+    if (fd < 0 || s == INVALID_SOCKET) return;
+    uintptr_t v = (uintptr_t)s;
+    fd_lock();
+    int empty = -1;
+    for (int i = 0; i < CRN_WS_MAX; i++) {
+        if (g_crtfd[i].fd == fd) { g_crtfd[i].sock = v; fd_unlock(); return; }
+        if (g_crtfd[i].fd < 0 && empty < 0) empty = i;
+    }
+    if (empty >= 0) { g_crtfd[empty].fd = fd; g_crtfd[empty].sock = v; }
+    fd_unlock();
+}
+
+static void fdent_clear(int fd) {
+    fd_lock();
+    for (int i = 0; i < CRN_WS_MAX; i++) {
+        if (g_crtfd[i].fd == fd) { g_crtfd[i].fd = -1; g_crtfd[i].sock = 0; break; }
+    }
+    fd_unlock();
+}
+
+static SOCKET fdent_get(int fd) {
+    SOCKET ret = INVALID_SOCKET;
+    if (fd < 0) return ret;
+    fd_lock();
+    for (int i = 0; i < CRN_WS_MAX; i++) {
+        if (g_crtfd[i].fd == fd) { ret = (SOCKET)g_crtfd[i].sock; break; }
+    }
+    fd_unlock();
+    return ret;
+}
+
+static SOCKET ws_resolve_fd(int fd) {
+    SOCKET s = fdent_get(fd);
+    if (s == INVALID_SOCKET) s = ws_find_low((uint32_t)fd);
+    return s;
+}
+
 static int __cdecl det__read(int fd, void *buf, unsigned int count) {
     InterlockedIncrement(&g_hook_hits);
-    SOCKET s = ws_find_low((uint32_t)fd);
+    SOCKET s = ws_resolve_fd(fd);
     if (s != INVALID_SOCKET && p_recv) {
         int n = count > 0x7fffffffU ? 0x7fffffff : (int)count;
         return det_recv_impl(s, (char *)buf, n, 0);
@@ -700,7 +764,7 @@ static int __cdecl det__read(int fd, void *buf, unsigned int count) {
 
 static int __cdecl det__write(int fd, const void *buf, unsigned int count) {
     InterlockedIncrement(&g_hook_hits);
-    SOCKET s = ws_find_low((uint32_t)fd);
+    SOCKET s = ws_resolve_fd(fd);
     if (s != INVALID_SOCKET && p_send) {
         int n = count > 0x7fffffffU ? 0x7fffffff : (int)count;
         return det_send_impl(s, (const char *)buf, n, 0);
@@ -710,9 +774,45 @@ static int __cdecl det__write(int fd, const void *buf, unsigned int count) {
 
 static int __cdecl det__close(int fd) {
     InterlockedIncrement(&g_hook_hits);
-    SOCKET s = ws_find_low((uint32_t)fd);
+    SOCKET s = fdent_get(fd);
+    if (s != INVALID_SOCKET) {
+        fdent_clear(fd);
+        ws_remove(s);
+        return p__close(fd);   /* CRT fd 拥有底层句柄，由 _close 回收槽位并关闭 */
+    }
+    s = ws_find_low((uint32_t)fd);
     if (s != INVALID_SOCKET && p_closesocket) { ws_remove(s); return p_closesocket(s); }
     return p__close(fd);
+}
+
+static int __cdecl det__open_osfhandle(intptr_t handle, int flags) {
+    InterlockedIncrement(&g_hook_hits);
+    int fd = p__open_osfhandle(handle, flags);
+    if (fd < 0) return fd;
+    SOCKET s = ws_find_low((uint32_t)(uintptr_t)handle);
+    if (s != INVALID_SOCKET) fdent_set(fd, s);
+    return fd;
+}
+
+static int __cdecl det__dup(int fd) {
+    InterlockedIncrement(&g_hook_hits);
+    int nfd = p__dup(fd);
+    if (nfd < 0) return nfd;
+    SOCKET s = ws_resolve_fd(fd);
+    if (s != INVALID_SOCKET) fdent_set(nfd, s);
+    return nfd;
+}
+
+static int __cdecl det__dup2(int fd, int fd2) {
+    InterlockedIncrement(&g_hook_hits);
+    SOCKET s = ws_resolve_fd(fd);
+    SOCKET old2 = fdent_get(fd2);
+    int rv = p__dup2(fd, fd2);
+    if (rv < 0) return rv;
+    if (old2 != INVALID_SOCKET && old2 != s) ws_remove(old2);
+    fdent_clear(fd2);
+    if (s != INVALID_SOCKET) fdent_set(fd2, s);
+    return rv;
 }
 
 /* ---------------------------------------------------------------- 安装 hook */
@@ -737,6 +837,8 @@ void crn_win_hook_install(void) {
     if (InterlockedCompareExchange(&g_init_done, 1, 0) != 0) return;
 
     if (GetModuleHandleW(L"ws2_32.dll") == NULL) LoadLibraryW(L"ws2_32.dll");
+
+    for (int i = 0; i < CRN_WS_MAX; i++) g_crtfd[i].fd = -1;
 
     if (MH_Initialize() != MH_OK) { g_hook_errs++; return; }
 
@@ -772,6 +874,9 @@ void crn_win_hook_install(void) {
     crn_try_hook_crt("_read",  (void *)det__read,  (void **)&p__read);
     crn_try_hook_crt("_write", (void *)det__write, (void **)&p__write);
     crn_try_hook_crt("_close", (void *)det__close, (void **)&p__close);
+    crn_try_hook_crt("_open_osfhandle", (void *)det__open_osfhandle, (void **)&p__open_osfhandle);
+    crn_try_hook_crt("_dup",  (void *)det__dup,  (void **)&p__dup);
+    crn_try_hook_crt("_dup2", (void *)det__dup2, (void **)&p__dup2);
 
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) g_hook_errs++;
 }
