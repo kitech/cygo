@@ -39,6 +39,8 @@ static volatile LONG g_init_done = 0;
 typedef SOCKET (WSAAPI *crn_pfn_socket)(int, int, int);
 typedef int    (WSAAPI *crn_pfn_connect)(SOCKET, const struct sockaddr *, int);
 typedef SOCKET (WSAAPI *crn_pfn_accept)(SOCKET, struct sockaddr *, int *);
+typedef int    (WSAAPI *crn_pfn_wsaconnect)(SOCKET, const struct sockaddr *, int, LPWSABUF, LPWSABUF, LPQOS, LPQOS);
+typedef SOCKET (WSAAPI *crn_pfn_wsaaccept)(SOCKET, struct sockaddr *, LPINT, LPCONDITIONPROC, DWORD_PTR);
 typedef int    (WSAAPI *crn_pfn_recv)(SOCKET, char *, int, int);
 typedef int    (WSAAPI *crn_pfn_send)(SOCKET, const char *, int, int);
 typedef int    (WSAAPI *crn_pfn_recvfrom)(SOCKET, char *, int, int, struct sockaddr *, int *);
@@ -66,6 +68,8 @@ typedef int    (WSAAPI *crn_pfn_wsaasyncselect)(SOCKET, HWND, u_int, long);
 static crn_pfn_socket      p_socket      = NULL;
 static crn_pfn_connect     p_connect     = NULL;
 static crn_pfn_accept      p_accept      = NULL;
+static crn_pfn_wsaconnect  p_wsaconnect  = NULL;
+static crn_pfn_wsaaccept   p_wsaaccept   = NULL;
 static crn_pfn_recv        p_recv        = NULL;
 static crn_pfn_send        p_send        = NULL;
 static crn_pfn_recvfrom    p_recvfrom    = NULL;
@@ -255,6 +259,62 @@ static SOCKET WSAAPI det_accept(SOCKET s, struct sockaddr *addr, int *addrlen) {
 
     for (;;) {
         SOCKET rv = p_accept(s, addr, addrlen);
+        if (rv != INVALID_SOCKET) { ws_ensure(rv); return rv; }
+        int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK) { ws_yield(s, YIELD_TYPE_ACCEPT); continue; }
+        return INVALID_SOCKET;
+    }
+}
+
+static int WSAAPI det_wsaconnect(SOCKET s, const struct sockaddr *name, int namelen,
+                                 LPWSABUF lpCallerData, LPWSABUF lpCalleeData,
+                                 LPQOS lpSQOS, LPQOS lpGQOS) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    /* 带 QoS / 连接数据时无法在协程里同步模拟握手，直接透传。 */
+    if (lpCallerData != NULL || lpCalleeData != NULL || lpSQOS != NULL || lpGQOS != NULL)
+        return p_wsaconnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+    if (!crn_in_procer())
+        return p_wsaconnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+    ws_ensure(s);
+    if (ws_user_nb(s))
+        return p_wsaconnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+
+    int rv = p_wsaconnect(s, name, namelen, lpCallerData, lpCalleeData, lpSQOS, lpGQOS);
+    if (rv == 0) return 0;
+    int err = WSAGetLastError();
+    if (err != WSAEWOULDBLOCK && err != WSAEINPROGRESS && err != WSAEALREADY)
+        return SOCKET_ERROR;
+
+    for (;;) {
+        ws_yield(s, YIELD_TYPE_CONNECT);
+        int soerr = 0;
+        int slen = (int)sizeof(soerr);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&soerr, &slen) == SOCKET_ERROR)
+            return SOCKET_ERROR;
+        if (soerr == 0) return 0;
+        if (soerr == WSAEWOULDBLOCK || soerr == WSAEINPROGRESS || soerr == WSAEALREADY)
+            continue;
+        WSASetLastError(soerr);
+        return SOCKET_ERROR;
+    }
+}
+
+static SOCKET WSAAPI det_wsaaccept(SOCKET s, struct sockaddr *addr, LPINT addrlen,
+                                   LPCONDITIONPROC lpfnCondition, DWORD_PTR dwCallbackData) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    /* 条件回调会被 OS 同步重复调用，无法与协程重试对齐，带回调直接透传。 */
+    if (lpfnCondition != NULL)
+        return p_wsaaccept(s, addr, addrlen, lpfnCondition, dwCallbackData);
+    if (!crn_in_procer())
+        return p_wsaaccept(s, addr, addrlen, lpfnCondition, dwCallbackData);
+    ws_ensure(s);
+    if (ws_user_nb(s))
+        return p_wsaaccept(s, addr, addrlen, lpfnCondition, dwCallbackData);
+
+    for (;;) {
+        SOCKET rv = p_wsaaccept(s, addr, addrlen, lpfnCondition, dwCallbackData);
         if (rv != INVALID_SOCKET) { ws_ensure(rv); return rv; }
         int err = WSAGetLastError();
         if (err == WSAEWOULDBLOCK) { ws_yield(s, YIELD_TYPE_ACCEPT); continue; }
@@ -683,6 +743,8 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "socket",      (void *)det_socket,      (void **)&p_socket);
     crn_try_hook(L"ws2_32.dll", "connect",     (void *)det_connect,     (void **)&p_connect);
     crn_try_hook(L"ws2_32.dll", "accept",      (void *)det_accept,      (void **)&p_accept);
+    crn_try_hook(L"ws2_32.dll", "WSAConnect",  (void *)det_wsaconnect,  (void **)&p_wsaconnect);
+    crn_try_hook(L"ws2_32.dll", "WSAAccept",   (void *)det_wsaaccept,   (void **)&p_wsaaccept);
     crn_try_hook(L"ws2_32.dll", "recv",        (void *)det_recv,        (void **)&p_recv);
     crn_try_hook(L"ws2_32.dll", "send",        (void *)det_send,        (void **)&p_send);
     crn_try_hook(L"ws2_32.dll", "recvfrom",    (void *)det_recvfrom,    (void **)&p_recvfrom);

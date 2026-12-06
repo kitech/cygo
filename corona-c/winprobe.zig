@@ -11,7 +11,7 @@
 //!   gc        park 的 fiber 栈上指针是唯一引用，GC_gcollect 后对象仍存活
 //!   echo      fiber 内用 POSIX 名字 socket/connect/accept/read/write/close 做回环 echo
 //!   multifd   fiber 内用 select / WSAPoll 同时等两个 socket（可读+可写），验证多 fd
-//!   wsa       fiber 内用 WSASocketA/W + WSASend/WSARecv/WSASendTo/WSARecvFrom/WSASendMsg 回环
+//!   wsa       fiber 内用 WSASocketA/W + WSAConnect/WSAAccept + WSASend/WSARecv/WSASendTo/WSARecvFrom/WSASendMsg 回环
 //!   sleep     fiber 内 usleep 期间进入 waiting，证明 Sleep 被 hook 成交替让出
 //!   evselect  WSAEventSelect 隐式非阻塞后，同步 recv 立即返回 WSAEWOULDBLOCK
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
@@ -97,11 +97,15 @@ extern "ws2_32" fn select(nfds: c_int, readfds: ?*FdSet, writefds: ?*FdSet,
     exceptfds: ?*FdSet, timeout: ?*const TimeVal) callconv(.winapi) c_int;
 extern "ws2_32" fn WSAPoll(fds: [*]WSAPollFd, nfds: c_ulong, timeout: c_int) callconv(.winapi) c_int;
 
-// WSA 同步收发（wsa 用例）
+// WSA 同步收发 / WSAConnect / WSAAccept（wsa 用例）
 extern "ws2_32" fn WSASocketA(af: c_int, typ: c_int, protocol: c_int,
     lpProtocolInfo: ?*anyopaque, g: c_uint, flags: c_ulong) callconv(.winapi) usize;
 extern "ws2_32" fn WSASocketW(af: c_int, typ: c_int, protocol: c_int,
     lpProtocolInfo: ?*anyopaque, g: c_uint, flags: c_ulong) callconv(.winapi) usize;
+extern "ws2_32" fn WSAConnect(s: usize, name: *const SockAddrIn, namelen: c_int,
+    callerData: ?*anyopaque, calleeData: ?*anyopaque, sqos: ?*anyopaque, gqos: ?*anyopaque) callconv(.winapi) c_int;
+extern "ws2_32" fn WSAAccept(s: usize, addr: ?*SockAddrIn, addrlen: ?*c_int,
+    lpfnCondition: ?*anyopaque, dwCallbackData: usize) callconv(.winapi) usize;
 extern "ws2_32" fn WSARecv(s: usize, bufs: [*]WSABUF, nbufs: c_ulong,
     nread: *c_ulong, flags: *c_ulong, ov: ?*anyopaque,
     cr: ?*anyopaque) callconv(.winapi) c_int;
@@ -551,6 +555,33 @@ fn workerWsa(_: voidptr) callconv(.c) void {
     }
     if (!std.mem.eql(u8, in[0..], out[0..])) { rc = E_WSA; return; }
 
+    // WSAConnect / WSAAccept（同步；QoS 与条件回调全空）
+    const client2 = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, 0);
+    if (client2 == INVALID_SOCKET) { rc = E_WSA; return; }
+    defer _ = closesocket(client2);
+    if (WSAConnect(client2, &sa, SA_LEN, null, null, null, null) != 0) { rc = E_WSA; return; }
+    const accepted2 = WSAAccept(listener, null, null, null, 0);
+    if (accepted2 == INVALID_SOCKET) { rc = E_WSA; return; }
+    defer _ = closesocket(accepted2);
+
+    var out2: [5]u8 = .{ 'w', 's', 'a', 'c', 'p' };
+    var sbuf2 = [1]WSABUF{.{ .len = 5, .buf = @ptrCast(&out2) }};
+    var nsent2: c_ulong = 0;
+    if (WSASend(client2, &sbuf2, 1, &nsent2, 0, null, null) != 0) { rc = E_WSA; return; }
+    if (nsent2 != 5) { rc = E_WSA; return; }
+
+    var in2: [5]u8 = undefined;
+    var got2: usize = 0;
+    while (got2 < 5) {
+        var rbuf2 = [1]WSABUF{.{ .len = @intCast(5 - got2), .buf = @ptrCast(&in2[got2]) }};
+        var nread2: c_ulong = 0;
+        var rflags2: c_ulong = 0;
+        if (WSARecv(accepted2, &rbuf2, 1, &nread2, &rflags2, null, null) != 0) { rc = E_WSA; return; }
+        if (nread2 == 0) { rc = E_WSA; return; }
+        got2 += @intCast(nread2);
+    }
+    if (!std.mem.eql(u8, in2[0..], out2[0..])) { rc = E_WSA; return; }
+
     // UDP：WSASendTo / WSARecvFrom
     const usrv = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (usrv == INVALID_SOCKET) { rc = E_WSA; return; }
@@ -809,7 +840,7 @@ fn caseMultiFd() void {
 fn caseWsa() void {
     const ready = crn_win_hook_ready();
     const errs = crn_win_hook_errs();
-    if (ready < 22) die("WSA 同步收发 hook 未装齐 (hooks={d})", .{ready});
+    if (ready < 28) die("WSAConnect/WSAAccept hook 未装齐 (hooks={d})", .{ready});
     if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
     _ = postWorker(workerWsa, 0);
     if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("wsa worker 未结束", .{});
