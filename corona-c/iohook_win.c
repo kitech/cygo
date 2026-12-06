@@ -7,7 +7,9 @@
 
 #include <winsock2.h>
 #include <windows.h>
+#include <ws2tcpip.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "MinHook.h"
 #include "coronapriv.h"
@@ -67,6 +69,9 @@ typedef void   (WINAPI *crn_pfn_sleep)(DWORD);
 typedef DWORD  (WINAPI *crn_pfn_sleepex)(DWORD, BOOL);
 typedef int    (WSAAPI *crn_pfn_wsaeventselect)(SOCKET, WSAEVENT, long);
 typedef int    (WSAAPI *crn_pfn_wsaasyncselect)(SOCKET, HWND, u_int, long);
+typedef struct hostent *(WSAAPI *crn_pfn_gethostbyname)(const char *);
+typedef int    (WSAAPI *crn_pfn_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
+typedef void   (WSAAPI *crn_pfn_freeaddrinfo)(struct addrinfo *);
 
 static crn_pfn_socket      p_socket      = NULL;
 static crn_pfn_connect     p_connect     = NULL;
@@ -93,6 +98,9 @@ static crn_pfn_sleep            p_sleep            = NULL;
 static crn_pfn_sleepex          p_sleepex          = NULL;
 static crn_pfn_wsaeventselect   p_wsaeventselect   = NULL;
 static crn_pfn_wsaasyncselect   p_wsaasyncselect   = NULL;
+static crn_pfn_gethostbyname    p_gethostbyname    = NULL;
+static crn_pfn_getaddrinfo      p_getaddrinfo      = NULL;
+static crn_pfn_freeaddrinfo     p_freeaddrinfo     = NULL;
 static crn_pfn_read        p__read       = NULL;
 static crn_pfn_write       p__write      = NULL;
 static crn_pfn_close       p__close      = NULL;
@@ -693,6 +701,90 @@ static int WSAAPI det_wsaasyncselect(SOCKET s, HWND hWnd, u_int wMsg, long lEven
     return p_wsaasyncselect(s, hWnd, wMsg, lEvent);
 }
 
+/* ------------------------------------------------------------- DNS detour */
+
+/* getaddrinfo/freeaddrinfo：同步透传系统解析器，不投递 evdns/netpoller。
+ * 结果由系统堆分配，调用方按原契约交给 freeaddrinfo；二者必须成对 hook，
+ * 否则分配/释放会被拆散。getaddrinfo 同时作为下面 gethostbyname 的解析入口。 */
+static int WSAAPI det_getaddrinfo(const char *node, const char *service,
+                                  const struct addrinfo *hints,
+                                  struct addrinfo **res) {
+    InterlockedIncrement(&g_hook_hits);
+    return p_getaddrinfo(node, service, hints, res);
+}
+
+static void WSAAPI det_freeaddrinfo(struct addrinfo *res) {
+    InterlockedIncrement(&g_hook_hits);
+    p_freeaddrinfo(res);
+}
+
+/* Windows 的 gethostbyname 把结果放在线程 TLS（每线程仅一份），同线程上
+ * 交替运行的 fiber 会互相覆盖。这里改成每 fiber 私有 hostent：用上面的
+ * getaddrinfo 同步解析，再填进 fiber 私有缓冲。与 iohook.c 的 gethostbyname
+ * （真实解析器 + fiber 私有缓冲）同构。 */
+typedef struct {
+    struct hostent  he;
+    char           *aliases[1];    /* 仅放结尾 NULL */
+    char           *addr_list[9];  /* 最多 8 个地址 + NULL */
+    struct in_addr  addrs[8];
+    char            name[256];
+} crn_hentbox;
+
+static __thread int g_dns_key;
+
+static struct hostent *WSAAPI det_gethostbyname(const char *name) {
+    InterlockedIncrement(&g_hook_hits);
+    /* NULL/空串的原语义是“本机主机名”，交给真实函数，别用 getaddrinfo 改写 */
+    if (!crn_in_procer() || name == NULL || name[0] == '\0')
+        return p_gethostbyname(name);
+
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;      /* gethostbyname 只返回 IPv4 */
+    hints.ai_socktype = SOCK_STREAM;  /* 每个地址取一条，避免按 socktype 重复 */
+    hints.ai_flags    = AI_CANONNAME;
+
+    int rv = det_getaddrinfo(name, NULL, &hints, &res);
+    if (rv != 0 || res == NULL) {
+        WSASetLastError(rv);          /* getaddrinfo 返回的即 WSA 错误码 */
+        if (res) det_freeaddrinfo(res);
+        return NULL;
+    }
+
+    crn_hentbox *box = crn_fiber_getspec(&g_dns_key);
+    if (box == NULL) {
+        box = crn_gc_malloc(sizeof(*box));
+        if (box == NULL) { det_freeaddrinfo(res); return p_gethostbyname(name); }
+        crn_fiber_setspec(&g_dns_key, box);
+    }
+
+    memset(box, 0, sizeof(*box));     /* 覆盖上一次结果，符合 gethostbyname 语义 */
+    const char *canon = (res->ai_canonname != NULL && res->ai_canonname[0] != '\0')
+                        ? res->ai_canonname : name;
+    strncpy(box->name, canon, sizeof(box->name) - 1);
+    box->he.h_name     = box->name;
+    box->he.h_aliases  = box->aliases;          /* aliases[0] == NULL */
+    box->he.h_addrtype = AF_INET;
+    box->he.h_length   = (short)sizeof(struct in_addr);
+
+    int n = 0;
+    for (struct addrinfo *ai = res; ai != NULL && n < 8; ai = ai->ai_next) {
+        if (ai->ai_family != AF_INET || ai->ai_addr == NULL) continue;
+        /* 用 memcpy 从 sin_addr 的字节偏移读取：某些实现（如 wine）返回的
+         * ai_addr 只有 2 字节对齐，直接按 struct sockaddr_in 成员访问会触发
+         * 对齐检查。sin_addr 位于 family(2)+port(2)=4 字节处。 */
+        memcpy(&box->addrs[n], (const char *)ai->ai_addr + 4, sizeof(struct in_addr));
+        box->addr_list[n] = (char *)&box->addrs[n];
+        n++;
+    }
+    det_freeaddrinfo(res);
+    box->addr_list[n] = NULL;
+    if (n == 0) { WSASetLastError(WSAHOST_NOT_FOUND); return NULL; }
+    box->he.h_addr_list = box->addr_list;
+    return &box->he;
+}
+
 /* ------------------------------------------------------------- UCRT detours */
 
 /* ------------------------------------------------------------------
@@ -865,6 +957,9 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "WSASendMsg",  (void *)det_wsasendmsg,  (void **)&p_wsasendmsg);
     crn_try_hook(L"ws2_32.dll", "WSAEventSelect", (void *)det_wsaeventselect, (void **)&p_wsaeventselect);
     crn_try_hook(L"ws2_32.dll", "WSAAsyncSelect", (void *)det_wsaasyncselect, (void **)&p_wsaasyncselect);
+    crn_try_hook(L"ws2_32.dll", "getaddrinfo",  (void *)det_getaddrinfo,  (void **)&p_getaddrinfo);
+    crn_try_hook(L"ws2_32.dll", "freeaddrinfo", (void *)det_freeaddrinfo, (void **)&p_freeaddrinfo);
+    crn_try_hook(L"ws2_32.dll", "gethostbyname", (void *)det_gethostbyname, (void **)&p_gethostbyname);
     /* WSARecvMsg 不是 ws2_32 的导出：需 WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER,
      * WSAID_WSARECVMSG) 取函数指针，无法用 MH_CreateHookApi 安装，跳过。 */
 

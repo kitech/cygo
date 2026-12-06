@@ -15,6 +15,7 @@
 //!   sleep     fiber 内 usleep 期间进入 waiting，证明 Sleep 被 hook 成交替让出
 //!   evselect  WSAEventSelect 隐式非阻塞后，同步 recv 立即返回 WSAEWOULDBLOCK
 //!   crtfd     fiber 内 _open_osfhandle/_dup/_dup2 包装 socket，read/write/close 透明回环
+//!   dns       gethostbyname 返回 fiber 私有 hostent（经同步 getaddrinfo）；getaddrinfo/freeaddrinfo 成对透传
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
 //!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
 //!
@@ -130,6 +131,13 @@ extern "ws2_32" fn WSAEventSelect(s: usize, hEvent: ?*anyopaque, events: c_long)
 extern "ws2_32" fn WSACreateEvent() callconv(.winapi) ?*anyopaque;
 extern "ws2_32" fn WSACloseEvent(hEvent: ?*anyopaque) callconv(.winapi) c_int;
 
+// DNS（dns 用例）：三个入口均被 iohook_win.c hook；
+// getaddrinfo/freeaddrinfo 同步透传（系统分配、系统释放）
+extern "ws2_32" fn gethostbyname(name: [*:0]const u8) callconv(.winapi) ?*HostEnt;
+extern "ws2_32" fn getaddrinfo(node: ?[*:0]const u8, service: ?[*:0]const u8,
+    hints: ?*const AddrInfo, res: *?*AddrInfo) callconv(.winapi) c_int;
+extern "ws2_32" fn freeaddrinfo(res: ?*AddrInfo) callconv(.winapi) void;
+
 // POSIX 名字：mingw 里 read/write/close 链接到 UCRT 的 _read/_write/_close，
 // 由 iohook_win.c 的进程内 hook 截获。
 extern "c" fn read(fd: c_int, buf: ?*anyopaque, count: c_uint) c_int;
@@ -167,6 +175,7 @@ const E_WSA: u32 = 6;
 const E_SLEEP: u32 = 7;
 const E_EVSELECT: u32 = 8;
 const E_CRTFD: u32 = 9;
+const E_DNS: u32 = 10;
 
 const SNAP_CAP: usize = 64;
 
@@ -179,6 +188,7 @@ const IPPROTO_UDP: c_int = 17;
 const WSAEWOULDBLOCK: c_int = 10035;
 const FD_READ: c_long = 0x01;
 const INVALID_SOCKET: usize = ~@as(usize, 0);
+const AI_NUMERICHOST: c_int = 0x0004;
 
 // UCRT _open_osfhandle flags（<fcntl.h>）
 const O_RDWR: c_int = 0x0002;
@@ -189,6 +199,25 @@ const SockAddrIn = extern struct {
     port: u16,
     addr: u32,
     zero: [8]u8,
+};
+
+const HostEnt = extern struct {
+    h_name: ?[*:0]u8,
+    h_aliases: ?[*]?[*:0]u8,
+    h_addrtype: c_short,
+    h_length: c_short,
+    h_addr_list: ?[*]?[*]u8,
+};
+
+const AddrInfo = extern struct {
+    ai_flags: c_int,
+    ai_family: c_int,
+    ai_socktype: c_int,
+    ai_protocol: c_int,
+    ai_addrlen: usize,
+    ai_canonname: ?[*:0]u8,
+    ai_addr: ?*anyopaque,
+    ai_next: ?*AddrInfo,
 };
 
 const SA_LEN: c_int = @intCast(@sizeOf(SockAddrIn));
@@ -986,6 +1015,58 @@ fn caseCrtFd() void {
     std.debug.print("WINPROBE crtfd: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
 }
 
+fn workerDns(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    // 1) getaddrinfo/freeaddrinfo 同步透传：系统分配、系统释放，成对回收
+    var res: ?*AddrInfo = null;
+    var hints: AddrInfo = std.mem.zeroes(AddrInfo);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_NUMERICHOST;
+    if (getaddrinfo("127.0.0.1", null, &hints, &res) != 0) { rc = E_DNS; return; }
+    const ai = res orelse { rc = E_DNS; return; };
+    if (ai.ai_family != AF_INET or ai.ai_addr == null) { freeaddrinfo(ai); rc = E_DNS; return; }
+    // ai_addr 只保证指向 sockaddr_in，不保证 4 字节对齐（wine 下可能是 2 字节）；
+    // 按字节读取 sin_addr（偏移 4 = family 2 + port 2），避免对齐敏感的结构体访问。
+    const sa_bytes = @as([*]const u8, @ptrCast(ai.ai_addr.?));
+    if (sa_bytes[4] != 0x7F or sa_bytes[5] != 0x00 or
+        sa_bytes[6] != 0x00 or sa_bytes[7] != 0x01)
+    {
+        freeaddrinfo(ai);
+        rc = E_DNS;
+        return;
+    }
+    freeaddrinfo(ai);
+
+    // 2) gethostbyname：fiber 内用 det_getaddrinfo 解析后填 fiber 私有 hostent
+    const he = gethostbyname("127.0.0.1") orelse { rc = E_DNS; return; };
+    if (he.h_addrtype != AF_INET) { rc = E_DNS; return; }
+    if (he.h_length != 4) { rc = E_DNS; return; }
+    const list = he.h_addr_list orelse { rc = E_DNS; return; };
+    const a0 = list[0] orelse { rc = E_DNS; return; };
+    if (a0[0] != 0x7F or a0[1] != 0x00 or a0[2] != 0x00 or a0[3] != 0x01) { rc = E_DNS; return; }
+    if (he.h_name == null or he.h_name.?[0] == 0) { rc = E_DNS; return; }
+}
+
+fn caseDns() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    if (ready < 34) die("DNS hook 未装齐 (hooks={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    _ = postWorker(workerDns, 0);
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("dns worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("dns 校验失败 code={d}", .{st});
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE dns: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
 fn caseOverflow() noreturn {
     std.debug.print("WINPROBE overflow: 期望进程退出码 70\n", .{});
     _ = postWorker(workerOverflow, OVF_STK);
@@ -1033,6 +1114,8 @@ pub fn main() void {
         caseEvSelect();
     } else if (std.mem.eql(u8, name, "crtfd")) {
         caseCrtFd();
+    } else if (std.mem.eql(u8, name, "dns")) {
+        caseDns();
     } else if (std.mem.eql(u8, name, "overflow")) {
         caseOverflow();
     } else if (std.mem.eql(u8, name, "all")) {
@@ -1042,7 +1125,7 @@ pub fn main() void {
         std.debug.print("WINPROBE: grow/shrink/gc PASS；开始 overflow\n", .{});
         caseOverflow();
     } else {
-        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|sleep|evselect|crtfd|overflow|all）", .{name});
+        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|sleep|evselect|crtfd|dns|overflow|all）", .{name});
     }
 
     std.debug.print("WINPROBE: PASS ({s})\n", .{name});
