@@ -16,7 +16,7 @@
 //!   evselect  WSAEventSelect 隐式非阻塞后，同步 recv 立即返回 WSAEWOULDBLOCK
 //!   crtfd     fiber 内 _open_osfhandle/_dup/_dup2 包装 socket，read/write/close 透明回环
 //!   dns       gethostbyname 返回 fiber 私有 hostent（经同步 getaddrinfo）；getaddrinfo/freeaddrinfo 成对透传
-//!   dnsrev    GetAddrInfoW 数字往返（透传）；gethostbyaddr 反向解析非 NULL 时校验 fiber 私有副本
+//!   dnsrev    GetAddrInfoW/getnameinfo/GetNameInfoW 数字往返（透传）；gethostbyaddr 反向解析非 NULL 时校验 fiber 私有副本
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
 //!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
 //!
@@ -145,6 +145,12 @@ extern "ws2_32" fn GetAddrInfoW(node: ?[*:0]const u16, service: ?[*:0]const u16,
     hints: ?*const AddrInfoW, res: *?*AddrInfoW) callconv(.winapi) c_int;
 extern "ws2_32" fn FreeAddrInfoW(res: ?*AddrInfoW) callconv(.winapi) void;
 
+// getnameinfo / GetNameInfoW（dnsrev 用例）：纯透传，结果写调用方缓冲
+extern "ws2_32" fn getnameinfo(sa: *const SockAddrIn, salen: c_int,
+    host: ?[*]u8, hostlen: c_ulong, serv: ?[*]u8, servlen: c_ulong, flags: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn GetNameInfoW(sa: *const SockAddrIn, salen: c_int,
+    node: ?[*]u16, nodelen: c_ulong, serv: ?[*]u16, servlen: c_ulong, flags: c_int) callconv(.winapi) c_int;
+
 // POSIX 名字：mingw 里 read/write/close 链接到 UCRT 的 _read/_write/_close，
 // 由 iohook_win.c 的进程内 hook 截获。
 extern "c" fn read(fd: c_int, buf: ?*anyopaque, count: c_uint) c_int;
@@ -197,6 +203,8 @@ const WSAEWOULDBLOCK: c_int = 10035;
 const FD_READ: c_long = 0x01;
 const INVALID_SOCKET: usize = ~@as(usize, 0);
 const AI_NUMERICHOST: c_int = 0x0004;
+const NI_MAXHOST: usize = 1025;
+const NI_NUMERICHOST: c_int = 0x02;
 
 // UCRT _open_osfhandle flags（<fcntl.h>）
 const O_RDWR: c_int = 0x0002;
@@ -1121,14 +1129,31 @@ fn workerDnsRev(_: voidptr) callconv(.c) void {
         if (a0[0] != 0x7F or a0[1] != 0x00 or a0[2] != 0x00 or a0[3] != 0x01) { rc = E_DNSREV; return; }
         if (h.h_name == null) { rc = E_DNSREV; return; }
     }
+
+    // 3) getnameinfo 纯透传：NI_NUMERICHOST 离线可算，校验写回调用方缓冲
+    var sa: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    sa.family = AF_INET;
+    sa.addr = 0x0100007F; // 127.0.0.1
+    var nbuf: [NI_MAXHOST]u8 = std.mem.zeroes([NI_MAXHOST]u8);
+    if (getnameinfo(&sa, SA_LEN, &nbuf, @intCast(nbuf.len), null, 0, NI_NUMERICHOST) != 0) { rc = E_DNSREV; return; }
+    if (!std.mem.startsWith(u8, nbuf[0..], "127.0.0.1")) { rc = E_DNSREV; return; }
+
+    // 4) GetNameInfoW 纯透传：同上，宽字符缓冲
+    var wbuf: [NI_MAXHOST]u16 = std.mem.zeroes([NI_MAXHOST]u16);
+    if (GetNameInfoW(&sa, SA_LEN, &wbuf, @intCast(wbuf.len), null, 0, NI_NUMERICHOST) != 0) { rc = E_DNSREV; return; }
+    const wwant = std.unicode.utf8ToUtf16LeStringLiteral("127.0.0.1");
+    var wi: usize = 0;
+    while (wi < wwant.len) : (wi += 1) {
+        if (wbuf[wi] != wwant[wi]) { rc = E_DNSREV; return; }
+    }
 }
 
 fn caseDnsRev() void {
     const ready = crn_win_hook_ready();
     const errs = crn_win_hook_errs();
-    // wine 的 ws2_32 只导出 GetAddrInfoExW（无 A 版），因此最低 39 个；
-    // 真 Windows 会多装 GetAddrInfoExA，达到 40。
-    if (ready < 39) die("DNS rev hook 未装齐 (hooks={d})", .{ready});
+    // wine 的 ws2_32 只导出 GetAddrInfoExW（无 A 版），因此最低 41 个；
+    // 真 Windows 会多装 GetAddrInfoExA，达到 42。
+    if (ready < 41) die("DNS rev hook 未装齐 (hooks={d})", .{ready});
     if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
     _ = postWorker(workerDnsRev, 0);
     if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("dnsrev worker 未结束", .{});

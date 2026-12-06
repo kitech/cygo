@@ -79,6 +79,9 @@ typedef int    (WSAAPI *crn_pfn_getaddrinfoexw)(PCWSTR, PCWSTR, DWORD, LPGUID, c
 typedef HANDLE (WSAAPI *crn_pfn_wsaasyncgethostbyname)(HWND, u_int, const char *, char *, int);
 typedef HANDLE (WSAAPI *crn_pfn_wsaasyncgethostbyaddr)(HWND, u_int, const char *, int, int, char *, int);
 
+typedef int    (WSAAPI *crn_pfn_getnameinfo)(const struct sockaddr *, socklen_t, char *, DWORD, char *, DWORD, int);
+typedef INT    (WSAAPI *crn_pfn_getnameinfow)(const SOCKADDR *, socklen_t, PWCHAR, DWORD, PWCHAR, DWORD, INT);
+
 static crn_pfn_socket      p_socket      = NULL;
 static crn_pfn_connect     p_connect     = NULL;
 static crn_pfn_accept      p_accept      = NULL;
@@ -113,6 +116,8 @@ static crn_pfn_getaddrinfoexa   p_GetAddrInfoExA   = NULL;
 static crn_pfn_getaddrinfoexw   p_GetAddrInfoExW   = NULL;
 static crn_pfn_wsaasyncgethostbyname p_WSAAsyncGetHostByName = NULL;
 static crn_pfn_wsaasyncgethostbyaddr p_WSAAsyncGetHostByAddr = NULL;
+static crn_pfn_getnameinfo     p_getnameinfo     = NULL;
+static crn_pfn_getnameinfow    p_GetNameInfoW    = NULL;
 static crn_pfn_read        p__read       = NULL;
 static crn_pfn_write       p__write      = NULL;
 static crn_pfn_close       p__close      = NULL;
@@ -905,6 +910,22 @@ static HANDLE WSAAPI det_WSAAsyncGetHostByAddr(HWND hWnd, u_int wMsg,
     return p_WSAAsyncGetHostByAddr(hWnd, wMsg, addr, len, type, buf, buflen);
 }
 
+/* getnameinfo / GetNameInfoW：地址→名字格式化，结果写调用方缓冲，
+ * 无共享 TLS 等跨 fiber 状态，与 Linux iohook.c 一致不做改写，纯透传只计数。 */
+static int WSAAPI det_getnameinfo(const struct sockaddr *sa, socklen_t salen,
+                                  char *host, DWORD hostlen,
+                                  char *serv, DWORD servlen, int flags) {
+    InterlockedIncrement(&g_hook_hits);
+    return p_getnameinfo(sa, salen, host, hostlen, serv, servlen, flags);
+}
+
+static INT WSAAPI det_GetNameInfoW(const SOCKADDR *sa, socklen_t salen,
+                                   PWCHAR node, DWORD nodelen,
+                                   PWCHAR serv, DWORD servlen, INT flags) {
+    InterlockedIncrement(&g_hook_hits);
+    return p_GetNameInfoW(sa, salen, node, nodelen, serv, servlen, flags);
+}
+
 /* ------------------------------------------------------------- UCRT detours */
 
 /* ------------------------------------------------------------------
@@ -1089,6 +1110,8 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "GetAddrInfoExW",(void *)det_GetAddrInfoExW,(void **)&p_GetAddrInfoExW);
     crn_try_hook(L"ws2_32.dll", "WSAAsyncGetHostByName", (void *)det_WSAAsyncGetHostByName, (void **)&p_WSAAsyncGetHostByName);
     crn_try_hook(L"ws2_32.dll", "WSAAsyncGetHostByAddr", (void *)det_WSAAsyncGetHostByAddr, (void **)&p_WSAAsyncGetHostByAddr);
+    crn_try_hook(L"ws2_32.dll", "getnameinfo",  (void *)det_getnameinfo,  (void **)&p_getnameinfo);
+    crn_try_hook(L"ws2_32.dll", "GetNameInfoW", (void *)det_GetNameInfoW, (void **)&p_GetNameInfoW);
     /* WSARecvMsg 不是 ws2_32 的导出：需 WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER,
      * WSAID_WSARECVMSG) 取函数指针，无法用 MH_CreateHookApi 安装，跳过。 */
 
