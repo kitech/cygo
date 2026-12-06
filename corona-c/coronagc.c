@@ -1,6 +1,7 @@
 #include <assert.h>
 #if defined(_WIN32)
 # include <windows.h>
+# include "iohook_win.h"
 #else
 # include <dlfcn.h>
 #endif
@@ -63,8 +64,8 @@ int crn_sleepms_nohook(int val) {
     int64_t fd = 1000*(val <= 0 ? (1234/1000) : val); // in us
     int64_t us = fd > 0 ? fd : 1;
 #if defined(_WIN32)
-    /* W1：Windows 无 LD_PRELOAD 式 hook，也不走 netpoller；直接 Sleep。 */
-    Sleep((DWORD)(us / 1000));
+    /* 走未 hook 的原函数：GC/调度上下文不能意外 yield。 */
+    crn_win_raw_sleep((unsigned long)(us / 1000));
     return 0;
 #else
     struct timespec ts;

@@ -28,6 +28,9 @@ extern pcond_broadcast_t pcond_broadcast_f;
 
 void initHook(void);
 
+/* 未经过 detour 的原始 Sleep（GC/调度内部使用）；ms 同 Win32 DWORD。 */
+void crn_win_raw_sleep(unsigned long ms);
+
 /* W2：真实 inline hook 的显式安装入口。当前只编译，不在主流程调用。 */
 void crn_win_hook_install(void);
 int crn_win_hook_ready(void);

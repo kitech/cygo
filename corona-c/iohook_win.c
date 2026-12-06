@@ -58,6 +58,10 @@ typedef int    (WSAAPI *crn_pfn_wsasend)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD
 typedef int    (WSAAPI *crn_pfn_wsarecvfrom)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, struct sockaddr *, LPINT, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
 typedef int    (WSAAPI *crn_pfn_wsasendto)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const struct sockaddr *, int, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
 typedef int    (WSAAPI *crn_pfn_wsasendmsg)(SOCKET, LPWSAMSG, DWORD, LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef void   (WINAPI *crn_pfn_sleep)(DWORD);
+typedef DWORD  (WINAPI *crn_pfn_sleepex)(DWORD, BOOL);
+typedef int    (WSAAPI *crn_pfn_wsaeventselect)(SOCKET, WSAEVENT, long);
+typedef int    (WSAAPI *crn_pfn_wsaasyncselect)(SOCKET, HWND, u_int, long);
 
 static crn_pfn_socket      p_socket      = NULL;
 static crn_pfn_connect     p_connect     = NULL;
@@ -78,6 +82,10 @@ static crn_pfn_wsasend     p_wsasend     = NULL;
 static crn_pfn_wsarecvfrom p_wsarecvfrom = NULL;
 static crn_pfn_wsasendto   p_wsasendto   = NULL;
 static crn_pfn_wsasendmsg  p_wsasendmsg  = NULL;
+static crn_pfn_sleep            p_sleep            = NULL;
+static crn_pfn_sleepex          p_sleepex          = NULL;
+static crn_pfn_wsaeventselect   p_wsaeventselect   = NULL;
+static crn_pfn_wsaasyncselect   p_wsaasyncselect   = NULL;
 static crn_pfn_read        p__read       = NULL;
 static crn_pfn_write       p__write      = NULL;
 static crn_pfn_close       p__close      = NULL;
@@ -564,6 +572,61 @@ static int WSAAPI det_wsapoll(WSAPOLLFD *fdarray, ULONG nfds, INT timeout) {
     }
 }
 
+/* --------------------------------------------------------- kernel32 detours */
+/* 不经过 detour 的原始 Sleep：GC/调度内部（crn_sleepms_nohook）用它，
+ * 避免在不可 yield 的上下文被 hook 捕获。 */
+void crn_win_raw_sleep(DWORD ms) {
+    if (p_sleep != NULL) { p_sleep(ms); return; }
+    Sleep(ms);
+}
+
+static void WINAPI det_sleep(DWORD ms) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) { p_sleep(ms); return; }
+
+    /* Sleep(0) 只让出当前时间片；INFINITE 用超大 timer 等效永久挂起。 */
+    if (ms == 0)
+        crn_procer_yield(0, YIELD_TYPE_TICK_WAKE);
+    else if (ms == INFINITE)
+        crn_procer_yield((int64_t)INFINITE, YIELD_TYPE_MSLEEP);
+    else
+        crn_procer_yield((int64_t)ms, YIELD_TYPE_MSLEEP);
+}
+
+static DWORD WINAPI det_sleepex(DWORD ms, BOOL alertable) {
+    InterlockedIncrement(&g_hook_hits);
+    /* bAlertable=TRUE 带 APC/完成例程语义，原样透传。 */
+    if (!crn_in_procer() || alertable) return p_sleepex(ms, alertable);
+
+    if (ms == 0)
+        crn_procer_yield(0, YIELD_TYPE_TICK_WAKE);
+    else if (ms == INFINITE)
+        crn_procer_yield((int64_t)INFINITE, YIELD_TYPE_MSLEEP);
+    else
+        crn_procer_yield((int64_t)ms, YIELD_TYPE_MSLEEP);
+    return 0;
+}
+
+/* WSAEventSelect / WSAAsyncSelect 成功后会隐式把 socket 置非阻塞，
+ * 记下 user_nb，之后 recv/send 等 detour 直接透传，不替调用方挂起。 */
+static int WSAAPI det_wsaeventselect(SOCKET s, WSAEVENT hEvent, long lNetworkEvents) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer()) return p_wsaeventselect(s, hEvent, lNetworkEvents);
+    ws_ensure(s);
+    ws_set_user_nb(s, 1);
+    return p_wsaeventselect(s, hEvent, lNetworkEvents);
+}
+
+static int WSAAPI det_wsaasyncselect(SOCKET s, HWND hWnd, u_int wMsg, long lEvent) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer()) return p_wsaasyncselect(s, hWnd, wMsg, lEvent);
+    ws_ensure(s);
+    ws_set_user_nb(s, 1);
+    return p_wsaasyncselect(s, hWnd, wMsg, lEvent);
+}
+
 /* ------------------------------------------------------------- UCRT detours */
 static int __cdecl det__read(int fd, void *buf, unsigned int count) {
     InterlockedIncrement(&g_hook_hits);
@@ -636,8 +699,13 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "WSARecvFrom", (void *)det_wsarecvfrom, (void **)&p_wsarecvfrom);
     crn_try_hook(L"ws2_32.dll", "WSASendTo",   (void *)det_wsasendto,   (void **)&p_wsasendto);
     crn_try_hook(L"ws2_32.dll", "WSASendMsg",  (void *)det_wsasendmsg,  (void **)&p_wsasendmsg);
+    crn_try_hook(L"ws2_32.dll", "WSAEventSelect", (void *)det_wsaeventselect, (void **)&p_wsaeventselect);
+    crn_try_hook(L"ws2_32.dll", "WSAAsyncSelect", (void *)det_wsaasyncselect, (void **)&p_wsaasyncselect);
     /* WSARecvMsg 不是 ws2_32 的导出：需 WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER,
      * WSAID_WSARECVMSG) 取函数指针，无法用 MH_CreateHookApi 安装，跳过。 */
+
+    crn_try_hook(L"kernel32.dll", "Sleep",   (void *)det_sleep,   (void **)&p_sleep);
+    crn_try_hook(L"kernel32.dll", "SleepEx", (void *)det_sleepex, (void **)&p_sleepex);
 
     crn_try_hook_crt("_read",  (void *)det__read,  (void **)&p__read);
     crn_try_hook_crt("_write", (void *)det__write, (void **)&p__write);

@@ -12,6 +12,8 @@
 //!   echo      fiber 内用 POSIX 名字 socket/connect/accept/read/write/close 做回环 echo
 //!   multifd   fiber 内用 select / WSAPoll 同时等两个 socket（可读+可写），验证多 fd
 //!   wsa       fiber 内用 WSASocketA/W + WSASend/WSARecv/WSASendTo/WSARecvFrom/WSASendMsg 回环
+//!   sleep     fiber 内 usleep 期间进入 waiting，证明 Sleep 被 hook 成交替让出
+//!   evselect  WSAEventSelect 隐式非阻塞后，同步 recv 立即返回 WSAEWOULDBLOCK
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
 //!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
 //!
@@ -115,6 +117,14 @@ extern "ws2_32" fn WSASendTo(s: usize, bufs: [*]WSABUF, nbufs: c_ulong,
 extern "ws2_32" fn WSASendMsg(s: usize, msg: *WSAMSG, flags: c_ulong,
     nsent: *c_ulong, ov: ?*anyopaque, cr: ?*anyopaque) callconv(.winapi) c_int;
 
+// Sleep 让出（sleep 用例）/ WSAEventSelect（evselect 用例）
+extern "c" fn usleep(us: c_uint) c_int;
+extern "ws2_32" fn recv(s: usize, buf: ?*anyopaque, len: c_int, flags: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+extern "ws2_32" fn WSAEventSelect(s: usize, hEvent: ?*anyopaque, events: c_long) callconv(.winapi) c_int;
+extern "ws2_32" fn WSACreateEvent() callconv(.winapi) ?*anyopaque;
+extern "ws2_32" fn WSACloseEvent(hEvent: ?*anyopaque) callconv(.winapi) c_int;
+
 // POSIX 名字：mingw 里 read/write/close 链接到 UCRT 的 _read/_write/_close，
 // 由 iohook_win.c 的进程内 hook 截获。
 extern "c" fn read(fd: c_int, buf: ?*anyopaque, count: c_uint) c_int;
@@ -146,6 +156,8 @@ const E_GC: u32 = 3;
 const E_ECHO: u32 = 4;
 const E_MULTIFD: u32 = 5;
 const E_WSA: u32 = 6;
+const E_SLEEP: u32 = 7;
+const E_EVSELECT: u32 = 8;
 
 const SNAP_CAP: usize = 64;
 
@@ -155,6 +167,8 @@ const SOCK_STREAM: c_int = 1;
 const SOCK_DGRAM: c_int = 2;
 const IPPROTO_TCP: c_int = 6;
 const IPPROTO_UDP: c_int = 17;
+const WSAEWOULDBLOCK: c_int = 10035;
+const FD_READ: c_long = 0x01;
 const INVALID_SOCKET: usize = ~@as(usize, 0);
 
 const SockAddrIn = extern struct {
@@ -206,6 +220,7 @@ var g_stage = std.atomic.Value(u32).init(STAGE_IDLE);
 var g_gc_done = std.atomic.Value(u32).init(0);
 var g_status = std.atomic.Value(u32).init(0);
 var g_release: voidptr = null;
+var g_sleep_done = std.atomic.Value(u32).init(0);
 
 // ===========================================================================
 // 小工具（只在 main 线程调用）
@@ -587,6 +602,65 @@ fn workerWsa(_: voidptr) callconv(.c) void {
     if (!std.mem.eql(u8, msg_in[0..], msg_out[0..])) { rc = E_WSA; return; }
 }
 
+fn workerSleep(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    // 通过 POSIX 名字 usleep 进入：mingw 内部转调 Sleep，验证 hook 后是让出
+    // fiber 而不是阻塞 machine 线程。时长留够 main 侧观察到 waiting。
+    const t0 = nowMs();
+    _ = usleep(1_000_000);
+    const dt = nowMs() -% t0;
+    if (dt < 900) { rc = E_SLEEP; return; }
+    g_sleep_done.store(1, .release);
+}
+
+fn workerEvSelect(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    const listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listener == INVALID_SOCKET) { rc = E_EVSELECT; return; }
+    defer _ = closesocket(listener);
+    var sa: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    sa.family = @intCast(AF_INET);
+    sa.addr = 0x0100007F;
+    if (bind(listener, &sa, SA_LEN) != 0) { rc = E_EVSELECT; return; }
+    if (listen(listener, 1) != 0) { rc = E_EVSELECT; return; }
+    var slen: c_int = SA_LEN;
+    if (getsockname(listener, &sa, &slen) != 0) { rc = E_EVSELECT; return; }
+
+    const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (client == INVALID_SOCKET) { rc = E_EVSELECT; return; }
+    defer _ = closesocket(client);
+    if (connect(client, &sa, SA_LEN) != 0) { rc = E_EVSELECT; return; }
+    const accepted = accept(listener, null, null);
+    if (accepted == INVALID_SOCKET) { rc = E_EVSELECT; return; }
+    defer _ = closesocket(accepted);
+
+    const ev = WSACreateEvent();
+    if (ev == null) { rc = E_EVSELECT; return; }
+    defer _ = WSACloseEvent(ev);
+    if (WSAEventSelect(accepted, ev, FD_READ) != 0) { rc = E_EVSELECT; return; }
+
+    // WSAEventSelect 隐式把 socket 置非阻塞：无数据时 recv 必须立即
+    // WSAEWOULDBLOCK，而不是被 detour 挂起等数据。
+    var b: [1]u8 = undefined;
+    const bp: *anyopaque = @ptrCast(&b);
+    const t0 = nowMs();
+    const rv = recv(accepted, bp, 1, 0);
+    const dt = nowMs() -% t0;
+    if (rv != -1) { rc = E_EVSELECT; return; }
+    if (WSAGetLastError() != WSAEWOULDBLOCK) { rc = E_EVSELECT; return; }
+    if (dt > 500) { rc = E_EVSELECT; return; }
+}
+
 // 收集器 fiber：在已注册 GC 的 fiber 线程上跑 stop-world GC。
 // want_noise!=null 时，GC 之后用同尺寸块覆盖可能被回收的 64B 槽位，
 // 若对象真的被回收，worker 的悬垂指针会读到 0x5A 而不是 0xA5。
@@ -746,6 +820,38 @@ fn caseWsa() void {
     std.debug.print("WINPROBE wsa: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
 }
 
+fn caseSleep() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    if (ready < 26) die("Sleep hook 未装齐 (hooks={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    g_sleep_done.store(0, .release);
+    const id = postWorker(workerSleep, 0);
+    _ = waitForParked(id, 700) orelse die("Sleep 期间 fiber 未进入 waiting", .{});
+    if (g_sleep_done.load(.acquire) != 0) die("Sleep 提前结束，未观察到挂起", .{});
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("sleep worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("sleep 校验失败 code={d}", .{st});
+    if (g_sleep_done.load(.acquire) == 0) die("Sleep 未完成", .{});
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE sleep: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
+fn caseEvSelect() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    if (ready < 26) die("WSAEventSelect hook 未装齐 (hooks={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    _ = postWorker(workerEvSelect, 0);
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("evselect worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("evselect 校验失败 code={d}", .{st});
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE evselect: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
 fn caseOverflow() noreturn {
     std.debug.print("WINPROBE overflow: 期望进程退出码 70\n", .{});
     _ = postWorker(workerOverflow, OVF_STK);
@@ -787,6 +893,10 @@ pub fn main() void {
         caseMultiFd();
     } else if (std.mem.eql(u8, name, "wsa")) {
         caseWsa();
+    } else if (std.mem.eql(u8, name, "sleep")) {
+        caseSleep();
+    } else if (std.mem.eql(u8, name, "evselect")) {
+        caseEvSelect();
     } else if (std.mem.eql(u8, name, "overflow")) {
         caseOverflow();
     } else if (std.mem.eql(u8, name, "all")) {
@@ -796,7 +906,7 @@ pub fn main() void {
         std.debug.print("WINPROBE: grow/shrink/gc PASS；开始 overflow\n", .{});
         caseOverflow();
     } else {
-        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|overflow|all）", .{name});
+        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|sleep|evselect|overflow|all）", .{name});
     }
 
     std.debug.print("WINPROBE: PASS ({s})\n", .{name});
