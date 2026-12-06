@@ -162,6 +162,8 @@ struct fiber {
 extern int crn_procer_yield(int64_t fd, int ytype);
 extern int crn_procer_yield_multi(int ytype, int nfds, const int64_t fds[], const int ytypes[]);
 extern bool crn_in_procer();
+extern bool crn_in_fiber();
+extern bool crn_in_fault();
 extern void crn_procer_resume_one(void* gr_, int ytype, int grid, int mcid);
 extern fiber* crn_fiber_getcur();
 extern void* crn_fiber_getspec(void* spec);

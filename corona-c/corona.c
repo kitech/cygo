@@ -1899,6 +1899,14 @@ static void* crn_procerx(void*arg) {
 bool __attribute__((no_instrument_function))
 crn_in_procer() { return gcurmcid__ != 0 && gcurmcid__ != 2 && gcurmcid__ != 1; }
 
+/* 当前线程是否正在执行某个 fiber：yield 回 machine loop 后 gcurgrid__ 归零。 */
+bool __attribute__((no_instrument_function))
+crn_in_fiber() { return gcurmcid__ != 0 && gcurgrid__ != 0; }
+
+/* 是否正在 fiber guard/VEH 处理路径里（此时禁止任何旁路线程/yield）。 */
+bool __attribute__((no_instrument_function))
+crn_in_fault() { return crn_in_fault_handler != 0; }
+
 // 在yield函数中，调用suspend之前调用
 static int crn_fiber_mark_curstk_used(fiber* gr) {
     int used_stkmark = 0;

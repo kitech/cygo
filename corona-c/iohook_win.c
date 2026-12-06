@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -82,6 +83,42 @@ typedef HANDLE (WSAAPI *crn_pfn_wsaasyncgethostbyaddr)(HWND, u_int, const char *
 typedef int    (WSAAPI *crn_pfn_getnameinfo)(const struct sockaddr *, socklen_t, char *, DWORD, char *, DWORD, int);
 typedef INT    (WSAAPI *crn_pfn_getnameinfow)(const SOCKADDR *, socklen_t, PWCHAR, DWORD, PWCHAR, DWORD, INT);
 
+typedef BOOL   (WSAAPI *crn_pfn_wsaconnectbynamea)(SOCKET, const char *, const char *,
+                                                   LPDWORD, LPSOCKADDR, LPDWORD, LPSOCKADDR,
+                                                   const struct timeval *, LPWSAOVERLAPPED);
+typedef BOOL   (WSAAPI *crn_pfn_wsaconnectbynamew)(SOCKET, const WCHAR *, const WCHAR *,
+                                                   LPDWORD, LPSOCKADDR, LPDWORD, LPSOCKADDR,
+                                                   const struct timeval *, LPWSAOVERLAPPED);
+typedef BOOL   (WSAAPI *crn_pfn_wsaconnectbylist)(SOCKET, PSOCKET_ADDRESS_LIST,
+                                                  LPDWORD, LPSOCKADDR, LPDWORD, LPSOCKADDR,
+                                                  const struct timeval *, LPWSAOVERLAPPED);
+typedef int    (WSAAPI *crn_pfn_wsarecvex)(SOCKET, char *, int, int *);
+typedef INT    (WSAAPI *crn_pfn_wsarecvmsg)(SOCKET, LPWSAMSG, LPDWORD, LPWSAOVERLAPPED,
+                                            LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef int    (WSAAPI *crn_pfn_wsaioctl)(SOCKET, DWORD, LPVOID, DWORD, LPVOID, DWORD,
+                                          LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+
+typedef BOOL   (WINAPI *crn_pfn_readfile)(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+typedef BOOL   (WINAPI *crn_pfn_writefile)(HANDLE, LPCVOID, DWORD, LPDWORD, LPOVERLAPPED);
+typedef BOOL   (WINAPI *crn_pfn_deviceio)(HANDLE, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+typedef BOOL   (WINAPI *crn_pfn_connectpipe)(HANDLE, LPOVERLAPPED);
+typedef BOOL   (WINAPI *crn_pfn_transactpipe)(HANDLE, LPVOID, DWORD, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+typedef BOOL   (WINAPI *crn_pfn_callpipe)(const void *, LPVOID, DWORD, LPVOID, DWORD, LPDWORD, DWORD);
+typedef BOOL   (WINAPI *crn_pfn_waitpipe)(const void *, DWORD);
+typedef BOOL   (WINAPI *crn_pfn_flushbuffers)(HANDLE);
+typedef BOOL   (WINAPI *crn_pfn_waitcomm)(HANDLE, LPDWORD, LPOVERLAPPED);
+typedef BOOL   (WINAPI *crn_pfn_readconsole)(HANDLE, LPVOID, DWORD, LPDWORD, PCONSOLE_READCONSOLE_CONTROL);
+typedef BOOL   (WINAPI *crn_pfn_readconin)(HANDLE, PINPUT_RECORD, DWORD, LPDWORD);
+typedef BOOL   (WINAPI *crn_pfn_peekpipe)(HANDLE, LPVOID, DWORD, LPDWORD, LPDWORD, LPDWORD);
+typedef BOOL   (WINAPI *crn_pfn_lockfile)(HANDLE, DWORD, DWORD, DWORD, DWORD, LPOVERLAPPED);
+typedef HANDLE (WINAPI *crn_pfn_findfirst)(const void *, void *);
+typedef BOOL   (WINAPI *crn_pfn_findnext)(HANDLE, void *);
+typedef BOOL   (WINAPI *crn_pfn_rdc)(HANDLE, LPVOID, DWORD, BOOL, DWORD, LPDWORD,
+                                     LPOVERLAPPED, LPOVERLAPPED_COMPLETION_ROUTINE);
+typedef INT    (WSAAPI *crn_pfn_lookupnext)(HANDLE, DWORD, LPDWORD, void *);
+typedef INT    (WSAAPI *crn_pfn_nspioctl)(HANDLE, DWORD, LPVOID, DWORD, LPVOID, DWORD,
+                                          LPDWORD, LPWSACOMPLETION);
+
 static crn_pfn_socket      p_socket      = NULL;
 static crn_pfn_connect     p_connect     = NULL;
 static crn_pfn_accept      p_accept      = NULL;
@@ -118,6 +155,37 @@ static crn_pfn_wsaasyncgethostbyname p_WSAAsyncGetHostByName = NULL;
 static crn_pfn_wsaasyncgethostbyaddr p_WSAAsyncGetHostByAddr = NULL;
 static crn_pfn_getnameinfo     p_getnameinfo     = NULL;
 static crn_pfn_getnameinfow    p_GetNameInfoW    = NULL;
+static crn_pfn_wsaconnectbynamea p_WSAConnectByNameA = NULL;
+static crn_pfn_wsaconnectbynamew p_WSAConnectByNameW = NULL;
+static crn_pfn_wsaconnectbylist  p_WSAConnectByList  = NULL;
+static crn_pfn_wsarecvex         p_wsarecvex         = NULL;
+static crn_pfn_wsarecvmsg        p_wsarecvmsg        = NULL;
+static crn_pfn_wsaioctl          p_wsaioctl          = NULL;
+static crn_pfn_readfile    p_ReadFile    = NULL;
+static crn_pfn_writefile   p_WriteFile   = NULL;
+static crn_pfn_deviceio    p_DeviceIoControl = NULL;
+static crn_pfn_connectpipe p_ConnectNamedPipe = NULL;
+static crn_pfn_transactpipe p_TransactNamedPipe = NULL;
+static crn_pfn_callpipe    p_CallNamedPipeA = NULL;
+static crn_pfn_callpipe    p_CallNamedPipeW = NULL;
+static crn_pfn_waitpipe    p_WaitNamedPipeA = NULL;
+static crn_pfn_waitpipe    p_WaitNamedPipeW = NULL;
+static crn_pfn_flushbuffers p_FlushFileBuffers = NULL;
+static crn_pfn_waitcomm    p_WaitCommEvent = NULL;
+static crn_pfn_readconsole p_ReadConsoleA = NULL;
+static crn_pfn_readconsole p_ReadConsoleW = NULL;
+static crn_pfn_readconin   p_ReadConsoleInputA = NULL;
+static crn_pfn_readconin   p_ReadConsoleInputW = NULL;
+static crn_pfn_peekpipe    p_PeekNamedPipe = NULL;
+static crn_pfn_lockfile    p_LockFileEx = NULL;
+static crn_pfn_findfirst   p_FindFirstFileA = NULL;
+static crn_pfn_findfirst   p_FindFirstFileW = NULL;
+static crn_pfn_findnext    p_FindNextFileA = NULL;
+static crn_pfn_findnext    p_FindNextFileW = NULL;
+static crn_pfn_rdc         p_ReadDirectoryChangesW = NULL;
+static crn_pfn_lookupnext  p_WSALookupServiceNextA = NULL;
+static crn_pfn_lookupnext  p_WSALookupServiceNextW = NULL;
+static crn_pfn_nspioctl    p_WSANSPIoctl = NULL;
 static crn_pfn_read        p__read       = NULL;
 static crn_pfn_write       p__write      = NULL;
 static crn_pfn_close       p__close      = NULL;
@@ -411,6 +479,104 @@ static int det_sendto_impl(SOCKET s, const char *buf, int len, int flags,
     }
 }
 
+/* ------------------------------------------- 旁路线程：让阻塞 API 不占 fiber */
+/* WSAConnectByName/ByList 以及一批 Win32 阻塞调用无法拆成“非阻塞 + 重试”，
+ * 只能原样调用；这里把真实调用放到临时线程，完成后向回环 UDP socket 发
+ * 一个字节，fiber 在 recv 上挂起并由 netpoller 唤醒。调用线程的 last-error
+ * 先复制到工作线程，再把调用后的值带回 fiber。 */
+typedef void (*crn_bcall_fn)(void *);
+
+typedef struct {
+    crn_bcall_fn        fn;
+    void               *arg;
+    DWORD               lasterr_in;
+    DWORD               lasterr_out;
+    SOCKET              wake;
+    struct sockaddr_in  wakeaddr;
+} crn_bcall;
+
+static DWORD WINAPI crn_bcall_worker(LPVOID p) {
+    crn_bcall *c = (crn_bcall *)p;
+    SetLastError(c->lasterr_in);
+    c->fn(c->arg);
+    c->lasterr_out = GetLastError();
+    if (p_sendto != NULL)
+        p_sendto(c->wake, "x", 1, 0, (const struct sockaddr *)&c->wakeaddr,
+                 (int)sizeof(c->wakeaddr));
+    else
+        sendto(c->wake, "x", 1, 0, (const struct sockaddr *)&c->wakeaddr,
+               (int)sizeof(c->wakeaddr));
+    return 0;
+}
+
+/* 旁路 setup 阶段的重入保护：CreateThread/GC 内部若再触发 hooked WriteFile，
+ * 直接同步执行，避免在 fiber 栈上递归建线程。 */
+static __thread int crn_bcall_setup = 0;
+
+static int crn_bcall_run(crn_bcall_fn fn, void *arg) {
+    if (crn_bcall_setup || !crn_in_fiber() || crn_in_fault() || !crn_in_procer() ||
+        p_socket == NULL || p_ioctlsocket == NULL || p_recv == NULL) {
+        fn(arg);
+        return 0;
+    }
+
+    crn_bcall_setup = 1;
+
+    SOCKET wake = p_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (wake == INVALID_SOCKET) { crn_bcall_setup = 0; fn(arg); return 0; }
+
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    if (bind(wake, (const struct sockaddr *)&a, (int)sizeof(a)) != 0) {
+        crn_bcall_setup = 0;
+        p_closesocket(wake);
+        fn(arg);
+        return 0;
+    }
+    int alen = (int)sizeof(a);
+    if (getsockname(wake, (struct sockaddr *)&a, &alen) != 0) {
+        crn_bcall_setup = 0;
+        p_closesocket(wake);
+        fn(arg);
+        return 0;
+    }
+    u_long one = 1;
+    p_ioctlsocket(wake, FIONBIO, &one);
+
+    crn_bcall c;
+    c.fn = fn;
+    c.arg = arg;
+    c.lasterr_in = GetLastError();
+    c.lasterr_out = c.lasterr_in;
+    c.wake = wake;
+    c.wakeaddr = a;
+
+    HANDLE th = CreateThread(NULL, 0, crn_bcall_worker, &c, 0, NULL);
+    if (th == NULL) {
+        crn_bcall_setup = 0;
+        p_closesocket(wake);
+        fn(arg);
+        return 0;
+    }
+    crn_bcall_setup = 0;
+
+    char b;
+    for (;;) {
+        int rv = p_recv(wake, &b, 1, 0);
+        if (rv >= 0) break;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) break;
+        crn_procer_yield((int64_t)(uintptr_t)wake, YIELD_TYPE_RECV);
+    }
+    WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    p_closesocket(wake);
+    SetLastError(c.lasterr_out);
+    return 1;
+}
+
 static int WSAAPI det_recv(SOCKET s, char *buf, int len, int flags) {
     InterlockedIncrement(&g_hook_hits);
     s = ws_map_sock(s);
@@ -527,6 +693,192 @@ static int WSAAPI det_wsasendmsg(SOCKET s, LPWSAMSG msg, DWORD flags, LPDWORD ns
         if (WSAGetLastError() != WSAEWOULDBLOCK) return SOCKET_ERROR;
         ws_yield(s, YIELD_TYPE_SENDMSG);
     }
+}
+
+/* WSAConnectByName / WSAConnectByList：官方明确“即使 socket 非阻塞也会阻塞”，
+ * 无法用非阻塞重试模拟，统一放到旁路线程执行。 */
+typedef struct {
+    SOCKET              s;
+    const char         *node;
+    const char         *svc;
+    LPDWORD             llen;
+    LPSOCKADDR          laddr;
+    LPDWORD             rlen;
+    LPSOCKADDR          raddr;
+    const struct timeval *tv;
+    LPWSAOVERLAPPED     reserved;
+    BOOL                ret;
+} crn_cbnamea;
+
+static void crn_cbnamea_call(void *p) {
+    crn_cbnamea *a = (crn_cbnamea *)p;
+    a->ret = p_WSAConnectByNameA(a->s, a->node, a->svc, a->llen, a->laddr,
+                                 a->rlen, a->raddr, a->tv, a->reserved);
+}
+
+static BOOL WSAAPI det_WSAConnectByNameA(SOCKET s, const char *node, const char *svc,
+                                         LPDWORD llen, LPSOCKADDR laddr,
+                                         LPDWORD rlen, LPSOCKADDR raddr,
+                                         const struct timeval *tv,
+                                         LPWSAOVERLAPPED reserved) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer() || node == NULL || svc == NULL || reserved != NULL)
+        return p_WSAConnectByNameA(s, node, svc, llen, laddr, rlen, raddr, tv, reserved);
+    crn_cbnamea a;
+    a.s = s; a.node = node; a.svc = svc;
+    a.llen = llen; a.laddr = laddr; a.rlen = rlen; a.raddr = raddr;
+    a.tv = tv; a.reserved = reserved; a.ret = FALSE;
+    crn_bcall_run(crn_cbnamea_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    SOCKET              s;
+    const WCHAR        *node;
+    const WCHAR        *svc;
+    LPDWORD             llen;
+    LPSOCKADDR          laddr;
+    LPDWORD             rlen;
+    LPSOCKADDR          raddr;
+    const struct timeval *tv;
+    LPWSAOVERLAPPED     reserved;
+    BOOL                ret;
+} crn_cbnamew;
+
+static void crn_cbnamew_call(void *p) {
+    crn_cbnamew *a = (crn_cbnamew *)p;
+    a->ret = p_WSAConnectByNameW(a->s, a->node, a->svc, a->llen, a->laddr,
+                                 a->rlen, a->raddr, a->tv, a->reserved);
+}
+
+static BOOL WSAAPI det_WSAConnectByNameW(SOCKET s, const WCHAR *node, const WCHAR *svc,
+                                         LPDWORD llen, LPSOCKADDR laddr,
+                                         LPDWORD rlen, LPSOCKADDR raddr,
+                                         const struct timeval *tv,
+                                         LPWSAOVERLAPPED reserved) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer() || node == NULL || svc == NULL || reserved != NULL)
+        return p_WSAConnectByNameW(s, node, svc, llen, laddr, rlen, raddr, tv, reserved);
+    crn_cbnamew a;
+    a.s = s; a.node = node; a.svc = svc;
+    a.llen = llen; a.laddr = laddr; a.rlen = rlen; a.raddr = raddr;
+    a.tv = tv; a.reserved = reserved; a.ret = FALSE;
+    crn_bcall_run(crn_cbnamew_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    SOCKET              s;
+    PSOCKET_ADDRESS_LIST list;
+    LPDWORD             llen;
+    LPSOCKADDR          laddr;
+    LPDWORD             rlen;
+    LPSOCKADDR          raddr;
+    const struct timeval *tv;
+    LPWSAOVERLAPPED     reserved;
+    BOOL                ret;
+} crn_cblist;
+
+static void crn_cblist_call(void *p) {
+    crn_cblist *a = (crn_cblist *)p;
+    a->ret = p_WSAConnectByList(a->s, a->list, a->llen, a->laddr,
+                                a->rlen, a->raddr, a->tv, a->reserved);
+}
+
+static BOOL WSAAPI det_WSAConnectByList(SOCKET s, PSOCKET_ADDRESS_LIST list,
+                                        LPDWORD llen, LPSOCKADDR laddr,
+                                        LPDWORD rlen, LPSOCKADDR raddr,
+                                        const struct timeval *tv,
+                                        LPWSAOVERLAPPED reserved) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer() || list == NULL || reserved != NULL)
+        return p_WSAConnectByList(s, list, llen, laddr, rlen, raddr, tv, reserved);
+    crn_cblist a;
+    a.s = s; a.list = list;
+    a.llen = llen; a.laddr = laddr; a.rlen = rlen; a.raddr = raddr;
+    a.tv = tv; a.reserved = reserved; a.ret = FALSE;
+    crn_bcall_run(crn_cblist_call, &a);
+    return a.ret;
+}
+
+/* WSARecvEx：recv 的 MSG_PARTIAL 变体，阻塞语义与 recv 相同。 */
+static int WSAAPI det_wsarecvex(SOCKET s, char *buf, int len, int *flags) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer()) return p_wsarecvex(s, buf, len, flags);
+    ws_ensure(s);
+    if (ws_user_nb(s)) return p_wsarecvex(s, buf, len, flags);
+
+    for (;;) {
+        int rv = p_wsarecvex(s, buf, len, flags);
+        if (rv >= 0) return rv;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return SOCKET_ERROR;
+        ws_yield(s, YIELD_TYPE_RECV);
+    }
+}
+
+/* WSARecvMsg 不是 ws2_32 的具名导出：正常路径是
+ * WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER, WSAID_WSARECVMSG)。
+ * 在取址处换成 detour，调用方拿到的就是可挂起的版本。 */
+static INT WSAAPI det_wsarecvmsg(SOCKET s, LPWSAMSG msg, LPDWORD nread,
+                                 LPWSAOVERLAPPED ov,
+                                 LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    InterlockedIncrement(&g_hook_hits);
+    if (p_wsarecvmsg == NULL) { WSASetLastError(WSAEINVAL); return SOCKET_ERROR; }
+    s = ws_map_sock(s);
+    if (!crn_in_procer()) return p_wsarecvmsg(s, msg, nread, ov, cr);
+    ws_ensure(s);
+    if (ws_user_nb(s) || ov != NULL || cr != NULL)
+        return p_wsarecvmsg(s, msg, nread, ov, cr);
+
+    for (;;) {
+        if (p_wsarecvmsg(s, msg, nread, ov, cr) == 0) return 0;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return SOCKET_ERROR;
+        ws_yield(s, YIELD_TYPE_RECVMSG);
+    }
+}
+
+static int WSAAPI det_wsaioctl(SOCKET s, DWORD code, LPVOID inbuf, DWORD inlen,
+                               LPVOID outbuf, DWORD outlen, LPDWORD bytes,
+                               LPWSAOVERLAPPED ov,
+                               LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (code != SIO_GET_EXTENSION_FUNCTION_POINTER ||
+        inbuf == NULL || inlen != sizeof(GUID) ||
+        outbuf == NULL || outlen < sizeof(void *) ||
+        ov != NULL || cr != NULL)
+        return p_wsaioctl(s, code, inbuf, inlen, outbuf, outlen, bytes, ov, cr);
+
+    GUID gid;
+    memcpy(&gid, inbuf, sizeof(gid));
+    static const GUID wsaid_wsarecvmsg = WSAID_WSARECVMSG;
+    if (!IsEqualGUID(&gid, &wsaid_wsarecvmsg))
+        return p_wsaioctl(s, code, inbuf, inlen, outbuf, outlen, bytes, ov, cr);
+
+    void *real = NULL;
+    DWORD got = 0;
+    if (p_wsaioctl(s, code, inbuf, inlen, &real, sizeof(real), &got, NULL, NULL) == SOCKET_ERROR)
+        return SOCKET_ERROR;
+    if (real == NULL || !crn_in_procer()) {
+        memcpy(outbuf, &real, sizeof(real));
+        if (bytes) *bytes = got;
+        return 0;
+    }
+    if (p_wsarecvmsg == NULL)
+        p_wsarecvmsg = (crn_pfn_wsarecvmsg)real;
+    if ((void *)p_wsarecvmsg != real) {   /* 不同 provider：交回原指针，避免调错实现 */
+        memcpy(outbuf, &real, sizeof(real));
+        if (bytes) *bytes = got;
+        return 0;
+    }
+    void *mine = (void *)det_wsarecvmsg;
+    memcpy(outbuf, &mine, sizeof(mine));
+    if (bytes) *bytes = (DWORD)sizeof(mine);
+    return 0;
 }
 
 static int WSAAPI det_closesocket(SOCKET s) {
@@ -1048,6 +1400,384 @@ static int __cdecl det__dup2(int fd, int fd2) {
     return rv;
 }
 
+/* ------------------------------------- Win32 句柄：同步阻塞调用走旁路线程 */
+/* 这些 API 没有“非阻塞 + 重试”形态；ov 为空（或本身无 overlapped 参数）时
+ * 交给 crn_bcall_run，fiber 在回环 UDP 上挂起，语义与直接调用一致。 */
+/* 标准输入/输出/错误句柄属于运行时自身日志通道（crn_write_stderr 直接
+ * WriteFile），不能旁路，否则会在 fault/GC 路径里 yield。 */
+static int crn_is_std_handle(HANDLE h) {
+    return h == GetStdHandle(STD_ERROR_HANDLE) ||
+           h == GetStdHandle(STD_OUTPUT_HANDLE) ||
+           h == GetStdHandle(STD_INPUT_HANDLE);
+}
+
+typedef struct {
+    HANDLE h; LPVOID buf; DWORD n; LPDWORD done; LPOVERLAPPED ov;
+    crn_pfn_readfile fn; BOOL ret;
+} crn_rwfile;
+
+static void crn_rwfile_call(void *p) {
+    crn_rwfile *a = (crn_rwfile *)p;
+    a->ret = a->fn(a->h, a->buf, a->n, a->done, a->ov);
+}
+
+static BOOL WINAPI det_ReadFile(HANDLE h, LPVOID buf, DWORD n, LPDWORD done, LPOVERLAPPED ov) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || ov != NULL) return p_ReadFile(h, buf, n, done, ov);
+    crn_rwfile a;
+    a.h = h; a.buf = buf; a.n = n; a.done = done; a.ov = ov; a.fn = p_ReadFile; a.ret = FALSE;
+    crn_bcall_run(crn_rwfile_call, &a);
+    return a.ret;
+}
+
+static BOOL WINAPI det_WriteFile(HANDLE h, LPCVOID buf, DWORD n, LPDWORD done, LPOVERLAPPED ov) {
+    InterlockedIncrement(&g_hook_hits);
+    /* 只旁路管道：运行时/GC 的日志写的是控制台或磁盘，若也旁路会在
+     * 机器线程上调 yield，且 CreateThread/GC 内部写会递归。 */
+    if (!crn_in_procer() || ov != NULL || crn_is_std_handle(h))
+        return p_WriteFile(h, buf, n, done, ov);
+    crn_rwfile a;
+    a.h = h; a.buf = (LPVOID)buf; a.n = n; a.done = done; a.ov = ov;
+    a.fn = (crn_pfn_readfile)p_WriteFile; a.ret = FALSE;
+    crn_bcall_run(crn_rwfile_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    HANDLE h; DWORD code; LPVOID in; DWORD inlen; LPVOID out; DWORD outlen;
+    LPDWORD retbytes; LPOVERLAPPED ov; BOOL ret;
+} crn_devio;
+
+static void crn_devio_call(void *p) {
+    crn_devio *a = (crn_devio *)p;
+    a->ret = p_DeviceIoControl(a->h, a->code, a->in, a->inlen, a->out, a->outlen,
+                               a->retbytes, a->ov);
+}
+
+static BOOL WINAPI det_DeviceIoControl(HANDLE h, DWORD code, LPVOID in, DWORD inlen,
+                                       LPVOID out, DWORD outlen, LPDWORD retbytes,
+                                       LPOVERLAPPED ov) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || ov != NULL)
+        return p_DeviceIoControl(h, code, in, inlen, out, outlen, retbytes, ov);
+    crn_devio a;
+    a.h = h; a.code = code; a.in = in; a.inlen = inlen; a.out = out; a.outlen = outlen;
+    a.retbytes = retbytes; a.ov = ov; a.ret = FALSE;
+    crn_bcall_run(crn_devio_call, &a);
+    return a.ret;
+}
+
+typedef struct { HANDLE h; LPOVERLAPPED ov; BOOL ret; } crn_connpipe;
+static void crn_connpipe_call(void *p) {
+    crn_connpipe *a = (crn_connpipe *)p;
+    a->ret = p_ConnectNamedPipe(a->h, a->ov);
+}
+static BOOL WINAPI det_ConnectNamedPipe(HANDLE h, LPOVERLAPPED ov) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || ov != NULL) return p_ConnectNamedPipe(h, ov);
+    crn_connpipe a; a.h = h; a.ov = ov; a.ret = FALSE;
+    crn_bcall_run(crn_connpipe_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    HANDLE h; LPVOID in; DWORD inlen; LPVOID out; DWORD outlen; LPDWORD read;
+    LPOVERLAPPED ov; BOOL ret;
+} crn_transpipe;
+static void crn_transpipe_call(void *p) {
+    crn_transpipe *a = (crn_transpipe *)p;
+    a->ret = p_TransactNamedPipe(a->h, a->in, a->inlen, a->out, a->outlen, a->read, a->ov);
+}
+static BOOL WINAPI det_TransactNamedPipe(HANDLE h, LPVOID in, DWORD inlen, LPVOID out,
+                                         DWORD outlen, LPDWORD read, LPOVERLAPPED ov) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || ov != NULL)
+        return p_TransactNamedPipe(h, in, inlen, out, outlen, read, ov);
+    crn_transpipe a;
+    a.h = h; a.in = in; a.inlen = inlen; a.out = out; a.outlen = outlen; a.read = read;
+    a.ov = ov; a.ret = FALSE;
+    crn_bcall_run(crn_transpipe_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    const void *name; LPVOID in; DWORD inlen; LPVOID out; DWORD outlen; LPDWORD read;
+    DWORD timeout; crn_pfn_callpipe fn; BOOL ret;
+} crn_callpipe;
+static void crn_callpipe_call(void *p) {
+    crn_callpipe *a = (crn_callpipe *)p;
+    a->ret = a->fn(a->name, a->in, a->inlen, a->out, a->outlen, a->read, a->timeout);
+}
+static BOOL WINAPI det_CallNamedPipeA(LPCSTR name, LPVOID in, DWORD inlen, LPVOID out,
+                                      DWORD outlen, LPDWORD read, DWORD timeout) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_CallNamedPipeA(name, in, inlen, out, outlen, read, timeout);
+    crn_callpipe a;
+    a.name = name; a.in = in; a.inlen = inlen; a.out = out; a.outlen = outlen;
+    a.read = read; a.timeout = timeout; a.fn = p_CallNamedPipeA; a.ret = FALSE;
+    crn_bcall_run(crn_callpipe_call, &a);
+    return a.ret;
+}
+static BOOL WINAPI det_CallNamedPipeW(LPCWSTR name, LPVOID in, DWORD inlen, LPVOID out,
+                                      DWORD outlen, LPDWORD read, DWORD timeout) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_CallNamedPipeW(name, in, inlen, out, outlen, read, timeout);
+    crn_callpipe a;
+    a.name = name; a.in = in; a.inlen = inlen; a.out = out; a.outlen = outlen;
+    a.read = read; a.timeout = timeout; a.fn = p_CallNamedPipeW; a.ret = FALSE;
+    crn_bcall_run(crn_callpipe_call, &a);
+    return a.ret;
+}
+
+typedef struct { const void *name; DWORD timeout; crn_pfn_waitpipe fn; BOOL ret; } crn_waitpipe;
+static void crn_waitpipe_call(void *p) {
+    crn_waitpipe *a = (crn_waitpipe *)p;
+    a->ret = a->fn(a->name, a->timeout);
+}
+static BOOL WINAPI det_WaitNamedPipeA(LPCSTR name, DWORD timeout) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || timeout == 0) return p_WaitNamedPipeA(name, timeout);
+    crn_waitpipe a; a.name = name; a.timeout = timeout; a.fn = p_WaitNamedPipeA; a.ret = FALSE;
+    crn_bcall_run(crn_waitpipe_call, &a);
+    return a.ret;
+}
+static BOOL WINAPI det_WaitNamedPipeW(LPCWSTR name, DWORD timeout) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || timeout == 0) return p_WaitNamedPipeW(name, timeout);
+    crn_waitpipe a; a.name = name; a.timeout = timeout; a.fn = p_WaitNamedPipeW; a.ret = FALSE;
+    crn_bcall_run(crn_waitpipe_call, &a);
+    return a.ret;
+}
+
+typedef struct { HANDLE h; BOOL ret; } crn_flush;
+static void crn_flush_call(void *p) {
+    crn_flush *a = (crn_flush *)p;
+    a->ret = p_FlushFileBuffers(a->h);
+}
+static BOOL WINAPI det_FlushFileBuffers(HANDLE h) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || crn_is_std_handle(h))
+        return p_FlushFileBuffers(h);
+    crn_flush a; a.h = h; a.ret = FALSE;
+    crn_bcall_run(crn_flush_call, &a);
+    return a.ret;
+}
+
+typedef struct { HANDLE h; LPDWORD mask; LPOVERLAPPED ov; BOOL ret; } crn_waitcomm;
+static void crn_waitcomm_call(void *p) {
+    crn_waitcomm *a = (crn_waitcomm *)p;
+    a->ret = p_WaitCommEvent(a->h, a->mask, a->ov);
+}
+static BOOL WINAPI det_WaitCommEvent(HANDLE h, LPDWORD mask, LPOVERLAPPED ov) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || ov != NULL) return p_WaitCommEvent(h, mask, ov);
+    crn_waitcomm a; a.h = h; a.mask = mask; a.ov = ov; a.ret = FALSE;
+    crn_bcall_run(crn_waitcomm_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    HANDLE h; LPVOID buf; DWORD n; LPDWORD read; PCONSOLE_READCONSOLE_CONTROL ctl;
+    crn_pfn_readconsole fn; BOOL ret;
+} crn_readcon;
+static void crn_readcon_call(void *p) {
+    crn_readcon *a = (crn_readcon *)p;
+    a->ret = a->fn(a->h, a->buf, a->n, a->read, a->ctl);
+}
+static BOOL WINAPI det_ReadConsoleA(HANDLE h, LPVOID buf, DWORD n, LPDWORD read,
+                                    PCONSOLE_READCONSOLE_CONTROL ctl) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_ReadConsoleA(h, buf, n, read, ctl);
+    crn_readcon a; a.h = h; a.buf = buf; a.n = n; a.read = read; a.ctl = ctl;
+    a.fn = p_ReadConsoleA; a.ret = FALSE;
+    crn_bcall_run(crn_readcon_call, &a);
+    return a.ret;
+}
+static BOOL WINAPI det_ReadConsoleW(HANDLE h, LPVOID buf, DWORD n, LPDWORD read,
+                                    PCONSOLE_READCONSOLE_CONTROL ctl) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_ReadConsoleW(h, buf, n, read, ctl);
+    crn_readcon a; a.h = h; a.buf = buf; a.n = n; a.read = read; a.ctl = ctl;
+    a.fn = p_ReadConsoleW; a.ret = FALSE;
+    crn_bcall_run(crn_readcon_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    HANDLE h; PINPUT_RECORD buf; DWORD n; LPDWORD read; crn_pfn_readconin fn; BOOL ret;
+} crn_readconin;
+static void crn_readconin_call(void *p) {
+    crn_readconin *a = (crn_readconin *)p;
+    a->ret = a->fn(a->h, a->buf, a->n, a->read);
+}
+static BOOL WINAPI det_ReadConsoleInputA(HANDLE h, PINPUT_RECORD buf, DWORD n, LPDWORD read) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_ReadConsoleInputA(h, buf, n, read);
+    crn_readconin a; a.h = h; a.buf = buf; a.n = n; a.read = read;
+    a.fn = p_ReadConsoleInputA; a.ret = FALSE;
+    crn_bcall_run(crn_readconin_call, &a);
+    return a.ret;
+}
+static BOOL WINAPI det_ReadConsoleInputW(HANDLE h, PINPUT_RECORD buf, DWORD n, LPDWORD read) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_ReadConsoleInputW(h, buf, n, read);
+    crn_readconin a; a.h = h; a.buf = buf; a.n = n; a.read = read;
+    a.fn = p_ReadConsoleInputW; a.ret = FALSE;
+    crn_bcall_run(crn_readconin_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    HANDLE h; LPVOID buf; DWORD n; LPDWORD read; LPDWORD avail; LPDWORD left; BOOL ret;
+} crn_peekpipe;
+static void crn_peekpipe_call(void *p) {
+    crn_peekpipe *a = (crn_peekpipe *)p;
+    a->ret = p_PeekNamedPipe(a->h, a->buf, a->n, a->read, a->avail, a->left);
+}
+static BOOL WINAPI det_PeekNamedPipe(HANDLE h, LPVOID buf, DWORD n, LPDWORD read,
+                                     LPDWORD avail, LPDWORD left) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_PeekNamedPipe(h, buf, n, read, avail, left);
+    crn_peekpipe a;
+    a.h = h; a.buf = buf; a.n = n; a.read = read; a.avail = avail; a.left = left; a.ret = FALSE;
+    crn_bcall_run(crn_peekpipe_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    HANDLE h; DWORD flags; DWORD reserved; DWORD lo; DWORD hi; LPOVERLAPPED ov; BOOL ret;
+} crn_lockfile;
+static void crn_lockfile_call(void *p) {
+    crn_lockfile *a = (crn_lockfile *)p;
+    a->ret = p_LockFileEx(a->h, a->flags, a->reserved, a->lo, a->hi, a->ov);
+}
+static BOOL WINAPI det_LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD lo,
+                                  DWORD hi, LPOVERLAPPED ov) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || (flags & LOCKFILE_FAIL_IMMEDIATELY))
+        return p_LockFileEx(h, flags, reserved, lo, hi, ov);
+    crn_lockfile a;
+    a.h = h; a.flags = flags; a.reserved = reserved; a.lo = lo; a.hi = hi;
+    a.ov = ov; a.ret = FALSE;
+    crn_bcall_run(crn_lockfile_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    const void *pattern; void *data; crn_pfn_findfirst fn; HANDLE ret;
+} crn_findfirst;
+static void crn_findfirst_call(void *p) {
+    crn_findfirst *a = (crn_findfirst *)p;
+    a->ret = a->fn(a->pattern, a->data);
+}
+static HANDLE WINAPI det_FindFirstFileA(LPCSTR pattern, LPWIN32_FIND_DATAA data) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_FindFirstFileA(pattern, data);
+    crn_findfirst a; a.pattern = pattern; a.data = data;
+    a.fn = p_FindFirstFileA; a.ret = INVALID_HANDLE_VALUE;
+    crn_bcall_run(crn_findfirst_call, &a);
+    return a.ret;
+}
+static HANDLE WINAPI det_FindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_FindFirstFileW(pattern, data);
+    crn_findfirst a; a.pattern = pattern; a.data = data;
+    a.fn = p_FindFirstFileW; a.ret = INVALID_HANDLE_VALUE;
+    crn_bcall_run(crn_findfirst_call, &a);
+    return a.ret;
+}
+
+typedef struct { HANDLE h; void *data; crn_pfn_findnext fn; BOOL ret; } crn_findnext;
+static void crn_findnext_call(void *p) {
+    crn_findnext *a = (crn_findnext *)p;
+    a->ret = a->fn(a->h, a->data);
+}
+static BOOL WINAPI det_FindNextFileA(HANDLE h, LPWIN32_FIND_DATAA data) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_FindNextFileA(h, data);
+    crn_findnext a; a.h = h; a.data = data; a.fn = p_FindNextFileA; a.ret = FALSE;
+    crn_bcall_run(crn_findnext_call, &a);
+    return a.ret;
+}
+static BOOL WINAPI det_FindNextFileW(HANDLE h, LPWIN32_FIND_DATAW data) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_FindNextFileW(h, data);
+    crn_findnext a; a.h = h; a.data = data; a.fn = p_FindNextFileW; a.ret = FALSE;
+    crn_bcall_run(crn_findnext_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    HANDLE h; LPVOID buf; DWORD n; BOOL sub; DWORD filter; LPDWORD retbytes;
+    LPOVERLAPPED ov; LPOVERLAPPED_COMPLETION_ROUTINE cr; BOOL ret;
+} crn_rdc;
+static void crn_rdc_call(void *p) {
+    crn_rdc *a = (crn_rdc *)p;
+    a->ret = p_ReadDirectoryChangesW(a->h, a->buf, a->n, a->sub, a->filter,
+                                     a->retbytes, a->ov, a->cr);
+}
+static BOOL WINAPI det_ReadDirectoryChangesW(HANDLE h, LPVOID buf, DWORD n, BOOL sub,
+                                             DWORD filter, LPDWORD retbytes,
+                                             LPOVERLAPPED ov,
+                                             LPOVERLAPPED_COMPLETION_ROUTINE cr) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || ov != NULL)
+        return p_ReadDirectoryChangesW(h, buf, n, sub, filter, retbytes, ov, cr);
+    crn_rdc a;
+    a.h = h; a.buf = buf; a.n = n; a.sub = sub; a.filter = filter;
+    a.retbytes = retbytes; a.ov = ov; a.cr = cr; a.ret = FALSE;
+    crn_bcall_run(crn_rdc_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    HANDLE h; DWORD flags; LPDWORD len; void *res; crn_pfn_lookupnext fn; INT ret;
+} crn_lookupnext;
+static void crn_lookupnext_call(void *p) {
+    crn_lookupnext *a = (crn_lookupnext *)p;
+    a->ret = a->fn(a->h, a->flags, a->len, a->res);
+}
+static INT WSAAPI det_WSALookupServiceNextA(HANDLE h, DWORD flags, LPDWORD len,
+                                            LPWSAQUERYSETA res) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_WSALookupServiceNextA(h, flags, len, res);
+    crn_lookupnext a; a.h = h; a.flags = flags; a.len = len; a.res = res;
+    a.fn = p_WSALookupServiceNextA; a.ret = SOCKET_ERROR;
+    crn_bcall_run(crn_lookupnext_call, &a);
+    return a.ret;
+}
+static INT WSAAPI det_WSALookupServiceNextW(HANDLE h, DWORD flags, LPDWORD len,
+                                            LPWSAQUERYSETW res) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer()) return p_WSALookupServiceNextW(h, flags, len, res);
+    crn_lookupnext a; a.h = h; a.flags = flags; a.len = len; a.res = res;
+    a.fn = p_WSALookupServiceNextW; a.ret = SOCKET_ERROR;
+    crn_bcall_run(crn_lookupnext_call, &a);
+    return a.ret;
+}
+
+typedef struct {
+    HANDLE h; DWORD code; LPVOID in; DWORD inlen; LPVOID out; DWORD outlen;
+    LPDWORD retbytes; LPWSACOMPLETION comp; INT ret;
+} crn_nspioctl;
+static void crn_nspioctl_call(void *p) {
+    crn_nspioctl *a = (crn_nspioctl *)p;
+    a->ret = p_WSANSPIoctl(a->h, a->code, a->in, a->inlen, a->out, a->outlen,
+                           a->retbytes, a->comp);
+}
+static INT WSAAPI det_WSANSPIoctl(HANDLE h, DWORD code, LPVOID in, DWORD inlen,
+                                  LPVOID out, DWORD outlen, LPDWORD retbytes,
+                                  LPWSACOMPLETION comp) {
+    InterlockedIncrement(&g_hook_hits);
+    if (!crn_in_procer() || comp != NULL)
+        return p_WSANSPIoctl(h, code, in, inlen, out, outlen, retbytes, comp);
+    crn_nspioctl a;
+    a.h = h; a.code = code; a.in = in; a.inlen = inlen; a.out = out; a.outlen = outlen;
+    a.retbytes = retbytes; a.comp = comp; a.ret = SOCKET_ERROR;
+    crn_bcall_run(crn_nspioctl_call, &a);
+    return a.ret;
+}
+
 /* ---------------------------------------------------------------- 安装 hook */
 static void crn_try_hook(const wchar_t *mod, const char *name, void *det, void **orig) {
     if (MH_CreateHookApi(mod, name, det, orig) == MH_OK)
@@ -1063,6 +1793,15 @@ static void crn_try_hook_crt(const char *name, void *det, void **orig) {
         st = MH_CreateHookApi(L"msvcrt.dll", name, det, orig);
     }
     if (st == MH_OK) g_hooked_fncnt++; else g_hook_errs++;
+}
+
+/* 可选导出（老系统 / wine 可能没有）：缺失时跳过，不算安装失败。 */
+static void crn_try_hook_opt(const wchar_t *mod, const char *name, void *det, void **orig) {
+    HMODULE h = GetModuleHandleW(mod);
+    if (h == NULL) h = LoadLibraryW(mod);
+    if (h == NULL) return;
+    if (GetProcAddress(h, name) == NULL) return;
+    crn_try_hook(mod, name, det, orig);
 }
 
 /* 显式安装入口：本次只编译，不在主流程调用。 */
@@ -1096,6 +1835,11 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "WSARecvFrom", (void *)det_wsarecvfrom, (void **)&p_wsarecvfrom);
     crn_try_hook(L"ws2_32.dll", "WSASendTo",   (void *)det_wsasendto,   (void **)&p_wsasendto);
     crn_try_hook(L"ws2_32.dll", "WSASendMsg",  (void *)det_wsasendmsg,  (void **)&p_wsasendmsg);
+    crn_try_hook(L"ws2_32.dll", "WSAIoctl",    (void *)det_wsaioctl,    (void **)&p_wsaioctl);
+    crn_try_hook_opt(L"ws2_32.dll", "WSAConnectByNameA", (void *)det_WSAConnectByNameA, (void **)&p_WSAConnectByNameA);
+    crn_try_hook_opt(L"ws2_32.dll", "WSAConnectByNameW", (void *)det_WSAConnectByNameW, (void **)&p_WSAConnectByNameW);
+    crn_try_hook_opt(L"ws2_32.dll", "WSAConnectByList",  (void *)det_WSAConnectByList,  (void **)&p_WSAConnectByList);
+    crn_try_hook_opt(L"mswsock.dll","WSARecvEx",         (void *)det_wsarecvex,         (void **)&p_wsarecvex);
     crn_try_hook(L"ws2_32.dll", "WSAEventSelect", (void *)det_wsaeventselect, (void **)&p_wsaeventselect);
     crn_try_hook(L"ws2_32.dll", "WSAAsyncSelect", (void *)det_wsaasyncselect, (void **)&p_wsaasyncselect);
     crn_try_hook(L"ws2_32.dll", "getaddrinfo",  (void *)det_getaddrinfo,  (void **)&p_getaddrinfo);
@@ -1112,11 +1856,34 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "WSAAsyncGetHostByAddr", (void *)det_WSAAsyncGetHostByAddr, (void **)&p_WSAAsyncGetHostByAddr);
     crn_try_hook(L"ws2_32.dll", "getnameinfo",  (void *)det_getnameinfo,  (void **)&p_getnameinfo);
     crn_try_hook(L"ws2_32.dll", "GetNameInfoW", (void *)det_GetNameInfoW, (void **)&p_GetNameInfoW);
-    /* WSARecvMsg 不是 ws2_32 的导出：需 WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER,
-     * WSAID_WSARECVMSG) 取函数指针，无法用 MH_CreateHookApi 安装，跳过。 */
+    crn_try_hook(L"ws2_32.dll", "WSALookupServiceNextA", (void *)det_WSALookupServiceNextA, (void **)&p_WSALookupServiceNextA);
+    crn_try_hook(L"ws2_32.dll", "WSALookupServiceNextW", (void *)det_WSALookupServiceNextW, (void **)&p_WSALookupServiceNextW);
+    crn_try_hook(L"ws2_32.dll", "WSANSPIoctl", (void *)det_WSANSPIoctl, (void **)&p_WSANSPIoctl);
 
     crn_try_hook(L"kernel32.dll", "Sleep",   (void *)det_sleep,   (void **)&p_sleep);
     crn_try_hook(L"kernel32.dll", "SleepEx", (void *)det_sleepex, (void **)&p_sleepex);
+    crn_try_hook(L"kernel32.dll", "ReadFile",    (void *)det_ReadFile,    (void **)&p_ReadFile);
+    crn_try_hook(L"kernel32.dll", "WriteFile",   (void *)det_WriteFile,   (void **)&p_WriteFile);
+    crn_try_hook(L"kernel32.dll", "DeviceIoControl", (void *)det_DeviceIoControl, (void **)&p_DeviceIoControl);
+    crn_try_hook(L"kernel32.dll", "ConnectNamedPipe", (void *)det_ConnectNamedPipe, (void **)&p_ConnectNamedPipe);
+    crn_try_hook(L"kernel32.dll", "TransactNamedPipe", (void *)det_TransactNamedPipe, (void **)&p_TransactNamedPipe);
+    crn_try_hook(L"kernel32.dll", "CallNamedPipeA", (void *)det_CallNamedPipeA, (void **)&p_CallNamedPipeA);
+    crn_try_hook(L"kernel32.dll", "CallNamedPipeW", (void *)det_CallNamedPipeW, (void **)&p_CallNamedPipeW);
+    crn_try_hook(L"kernel32.dll", "WaitNamedPipeA", (void *)det_WaitNamedPipeA, (void **)&p_WaitNamedPipeA);
+    crn_try_hook(L"kernel32.dll", "WaitNamedPipeW", (void *)det_WaitNamedPipeW, (void **)&p_WaitNamedPipeW);
+    crn_try_hook(L"kernel32.dll", "FlushFileBuffers", (void *)det_FlushFileBuffers, (void **)&p_FlushFileBuffers);
+    crn_try_hook(L"kernel32.dll", "WaitCommEvent", (void *)det_WaitCommEvent, (void **)&p_WaitCommEvent);
+    crn_try_hook(L"kernel32.dll", "ReadConsoleA", (void *)det_ReadConsoleA, (void **)&p_ReadConsoleA);
+    crn_try_hook(L"kernel32.dll", "ReadConsoleW", (void *)det_ReadConsoleW, (void **)&p_ReadConsoleW);
+    crn_try_hook(L"kernel32.dll", "ReadConsoleInputA", (void *)det_ReadConsoleInputA, (void **)&p_ReadConsoleInputA);
+    crn_try_hook(L"kernel32.dll", "ReadConsoleInputW", (void *)det_ReadConsoleInputW, (void **)&p_ReadConsoleInputW);
+    crn_try_hook(L"kernel32.dll", "PeekNamedPipe", (void *)det_PeekNamedPipe, (void **)&p_PeekNamedPipe);
+    crn_try_hook(L"kernel32.dll", "LockFileEx", (void *)det_LockFileEx, (void **)&p_LockFileEx);
+    crn_try_hook(L"kernel32.dll", "FindFirstFileA", (void *)det_FindFirstFileA, (void **)&p_FindFirstFileA);
+    crn_try_hook(L"kernel32.dll", "FindFirstFileW", (void *)det_FindFirstFileW, (void **)&p_FindFirstFileW);
+    crn_try_hook(L"kernel32.dll", "FindNextFileA", (void *)det_FindNextFileA, (void **)&p_FindNextFileA);
+    crn_try_hook(L"kernel32.dll", "FindNextFileW", (void *)det_FindNextFileW, (void **)&p_FindNextFileW);
+    crn_try_hook(L"kernel32.dll", "ReadDirectoryChangesW", (void *)det_ReadDirectoryChangesW, (void **)&p_ReadDirectoryChangesW);
 
     crn_try_hook_crt("_read",  (void *)det__read,  (void **)&p__read);
     crn_try_hook_crt("_write", (void *)det__write, (void **)&p__write);

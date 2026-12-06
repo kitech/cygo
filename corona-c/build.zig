@@ -418,6 +418,7 @@ fn buildWindows(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     probe.root_module.addObjectFile(.{ .cwd_relative = b.pathJoin(&.{ vcpkg_lib, mh_implib }) });
     probe.root_module.linkSystemLibrary("pthread", .{});
     probe.root_module.linkSystemLibrary("ws2_32", .{});      // WSAStartup
+    probe.root_module.linkSystemLibrary("mswsock", .{});     // WSARecvEx
 
     const probe_install = b.addInstallArtifact(probe, .{});
     const mh_dll_install = b.addInstallFileWithDir(

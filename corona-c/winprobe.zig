@@ -17,6 +17,8 @@
 //!   crtfd     fiber 内 _open_osfhandle/_dup/_dup2 包装 socket，read/write/close 透明回环
 //!   dns       gethostbyname 返回 fiber 私有 hostent（经同步 getaddrinfo）；getaddrinfo/freeaddrinfo 成对透传
 //!   dnsrev    GetAddrInfoW/getnameinfo/GetNameInfoW 数字往返（透传）；gethostbyaddr 反向解析非 NULL 时校验 fiber 私有副本
+//!   batchj    WSAConnectByNameA/W（旁路线程 yield）+ WSARecvEx/WSARecvMsg 收包 yield
+//!   blockio   匿名管道 ReadFile/WriteFile/PeekNamedPipe/FlushFileBuffers + FindFirstFile
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
 //!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
 //!
@@ -124,6 +126,36 @@ extern "ws2_32" fn WSASendTo(s: usize, bufs: [*]WSABUF, nbufs: c_ulong,
 extern "ws2_32" fn WSASendMsg(s: usize, msg: *WSAMSG, flags: c_ulong,
     nsent: *c_ulong, ov: ?*anyopaque, cr: ?*anyopaque) callconv(.winapi) c_int;
 
+// Batch J：ByName/ByList + WSARecvEx + WSAIoctl 取 WSARecvMsg
+extern "ws2_32" fn WSAConnectByNameA(s: usize, node: [*:0]const u8, svc: [*:0]const u8,
+    llen: *c_ulong, laddr: ?*SockAddrIn, rlen: *c_ulong, raddr: ?*SockAddrIn,
+    tv: ?*const TimeVal, reserved: ?*anyopaque) callconv(.winapi) c_int;
+extern "ws2_32" fn WSAConnectByNameW(s: usize, node: [*:0]const u16, svc: [*:0]const u16,
+    llen: *c_ulong, laddr: ?*SockAddrIn, rlen: *c_ulong, raddr: ?*SockAddrIn,
+    tv: ?*const TimeVal, reserved: ?*anyopaque) callconv(.winapi) c_int;
+extern "ws2_32" fn WSAIoctl(s: usize, code: c_ulong, inbuf: ?*const anyopaque, inlen: c_ulong,
+    outbuf: ?*anyopaque, outlen: c_ulong, bytes: ?*c_ulong,
+    ov: ?*anyopaque, cr: ?*anyopaque) callconv(.winapi) c_int;
+extern "mswsock" fn WSARecvEx(s: usize, buf: ?*anyopaque, len: c_int, flags: *c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn send(s: usize, buf: ?*const anyopaque, len: c_int, flags: c_int) callconv(.winapi) c_int;
+extern "ws2_32" fn ioctlsocket(s: usize, cmd: c_long, argp: *c_ulong) callconv(.winapi) c_int;
+extern "kernel32" fn GetModuleHandleW(name: [*:0]const u16) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GetProcAddress(h: ?*anyopaque, name: [*:0]const u8) callconv(.winapi) ?*anyopaque;
+
+// Win32 阻塞句柄（blockio 用例）
+extern "kernel32" fn CreatePipe(read: *usize, write: *usize, sa: ?*anyopaque, size: u32) callconv(.winapi) c_int;
+extern "kernel32" fn ReadFile(h: usize, buf: ?*anyopaque, n: u32, done: ?*u32, ov: ?*anyopaque) callconv(.winapi) c_int;
+extern "kernel32" fn WriteFile(h: usize, buf: ?*const anyopaque, n: u32, done: ?*u32, ov: ?*anyopaque) callconv(.winapi) c_int;
+extern "kernel32" fn PeekNamedPipe(h: usize, buf: ?*anyopaque, n: u32, read: ?*u32,
+    avail: ?*u32, left: ?*u32) callconv(.winapi) c_int;
+extern "kernel32" fn FlushFileBuffers(h: usize) callconv(.winapi) c_int;
+extern "kernel32" fn CreateFileA(name: [*:0]const u8, access: u32, share: u32, sa: ?*anyopaque,
+    disp: u32, flags: u32, tmpl: ?*anyopaque) callconv(.winapi) usize;
+extern "kernel32" fn DeleteFileA(name: [*:0]const u8) callconv(.winapi) c_int;
+extern "kernel32" fn CloseHandle(h: usize) callconv(.winapi) c_int;
+extern "kernel32" fn FindFirstFileA(pattern: [*:0]const u8, data: *FindData) callconv(.winapi) usize;
+extern "kernel32" fn FindClose(h: usize) callconv(.winapi) c_int;
+
 // Sleep 让出（sleep 用例）/ WSAEventSelect（evselect 用例）
 extern "c" fn usleep(us: c_uint) c_int;
 extern "ws2_32" fn recv(s: usize, buf: ?*anyopaque, len: c_int, flags: c_int) callconv(.winapi) c_int;
@@ -190,6 +222,8 @@ const E_EVSELECT: u32 = 8;
 const E_CRTFD: u32 = 9;
 const E_DNS: u32 = 10;
 const E_DNSREV: u32 = 11;
+const E_BATCHJ: u32 = 12;
+const E_BLOCKIO: u32 = 13;
 
 const SNAP_CAP: usize = 64;
 
@@ -205,6 +239,13 @@ const INVALID_SOCKET: usize = ~@as(usize, 0);
 const AI_NUMERICHOST: c_int = 0x0004;
 const NI_MAXHOST: usize = 1025;
 const NI_NUMERICHOST: c_int = 0x02;
+const WSA_FLAG_OVERLAPPED: c_ulong = 0x01;
+const FIONBIO: c_long = @bitCast(@as(u32, 0x8004667e));
+const SIO_GET_EXTENSION_FUNCTION_POINTER: c_ulong = 0xC0000000 | 0x08000000 | 6;
+const INVALID_HANDLE_VALUE: usize = ~@as(usize, 0);
+const GENERIC_WRITE: u32 = 0x40000000;
+const CREATE_ALWAYS: u32 = 2;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
 // UCRT _open_osfhandle flags（<fcntl.h>）
 const O_RDWR: c_int = 0x0002;
@@ -245,6 +286,41 @@ const AddrInfoW = extern struct {
     ai_canonname: ?[*:0]u16,
     ai_addr: ?*anyopaque,
     ai_next: ?*AddrInfoW,
+};
+
+const Guid = extern struct {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [8]u8,
+};
+const WSAID_WSARECVMSG = Guid{
+    .data1 = 0xf689d7c8,
+    .data2 = 0x6f1f,
+    .data3 = 0x436b,
+    .data4 = [8]u8{ 0x8a, 0x53, 0xe5, 0x4f, 0xe3, 0x51, 0xc3, 0x22 },
+};
+const SocketAddress = extern struct {
+    lpSockaddr: ?*anyopaque,
+    iSockaddrLength: c_int,
+};
+const SocketAddressList = extern struct {
+    iAddressCount: c_int,
+    Address: [1]SocketAddress,
+};
+const WSARecvMsgFn = *const fn (usize, *WSAMSG, *c_ulong, ?*anyopaque, ?*anyopaque) callconv(.winapi) c_int;
+
+const FindData = extern struct {
+    dwFileAttributes: u32,
+    ftCreationTime: [2]u32,
+    ftLastAccessTime: [2]u32,
+    ftLastWriteTime: [2]u32,
+    nFileSizeHigh: u32,
+    nFileSizeLow: u32,
+    dwReserved0: u32,
+    dwReserved1: u32,
+    cFileName: [260]u8,
+    cAlternateFileName: [14]u8,
 };
 
 const SA_LEN: c_int = @intCast(@sizeOf(SockAddrIn));
@@ -290,6 +366,25 @@ var g_gc_done = std.atomic.Value(u32).init(0);
 var g_status = std.atomic.Value(u32).init(0);
 var g_release: voidptr = null;
 var g_sleep_done = std.atomic.Value(u32).init(0);
+var g_delay_sock: usize = INVALID_SOCKET;
+var g_delay_ms: u32 = 0;
+var g_delay_done = std.atomic.Value(u32).init(0);
+var g_pipe_wr: usize = 0;
+var g_bj_step = std.atomic.Value(u32).init(0);
+
+fn delayedSend(_: voidptr) callconv(.c) void {
+    Sleep(g_delay_ms);
+    var msg: [5]u8 = .{ 'd', 'e', 'l', 'a', 'y' };
+    _ = send(g_delay_sock, @ptrCast(&msg), 5, 0);
+    g_delay_done.store(1, .release);
+}
+
+fn pipeWriter(_: voidptr) callconv(.c) void {
+    Sleep(g_delay_ms);
+    var msg: [5]u8 = .{ 'p', 'i', 'p', 'e', '!' };
+    var n: u32 = 0;
+    _ = WriteFile(g_pipe_wr, @ptrCast(&msg), 5, &n, null);
+}
 
 // ===========================================================================
 // 小工具（只在 main 线程调用）
@@ -1164,6 +1259,286 @@ fn caseDnsRev() void {
     std.debug.print("WINPROBE dnsrev: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
 }
 
+fn setBlocking(s: usize) void {
+    var zero: c_ulong = 0;
+    _ = ioctlsocket(s, FIONBIO, &zero);
+}
+
+fn workerBatchJ(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    // 监听 socket 用 WSA_FLAG_OVERLAPPED，accept 出来的 socket 才能取 WSARecvMsg。
+    g_bj_step.store(1, .release);
+    const listener = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
+    if (listener == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+    defer _ = closesocket(listener);
+    var sa: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    sa.family = @intCast(AF_INET);
+    sa.addr = 0x0100007F;
+    g_bj_step.store(2, .release);
+    if (bind(listener, &sa, SA_LEN) != 0) { rc = E_BATCHJ; return; }
+    g_bj_step.store(3, .release);
+    if (listen(listener, 1) != 0) { rc = E_BATCHJ; return; }
+    var slen: c_int = SA_LEN;
+    g_bj_step.store(4, .release);
+    if (getsockname(listener, &sa, &slen) != 0) { rc = E_BATCHJ; return; }
+    const port_host: u16 = @byteSwap(sa.port);
+    var pbuf: [8]u8 = std.mem.zeroes([8]u8);
+    var plen: usize = 0;
+    var pv: u16 = port_host;
+    if (pv == 0) {
+        pbuf[0] = '0';
+        plen = 1;
+    } else {
+        var tmp: [8]u8 = undefined;
+        var tn: usize = 0;
+        while (pv > 0) : (pv /= 10) {
+            tmp[tn] = @intCast('0' + pv % 10);
+            tn += 1;
+        }
+        while (plen < tn) : (plen += 1) pbuf[plen] = tmp[tn - 1 - plen];
+    }
+    pbuf[plen] = 0;
+    const portstr: [*:0]const u8 = @ptrCast(&pbuf);
+
+    // WSAConnectByNameA（A 版）
+    g_bj_step.store(5, .release);
+    const client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (client == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+    defer _ = closesocket(client);
+    setBlocking(client); // ByName 官方要求阻塞语义
+    var llen: c_ulong = @sizeOf(SockAddrIn);
+    var rlen: c_ulong = @sizeOf(SockAddrIn);
+    var laddr: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    var raddr: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    g_bj_step.store(6, .release);
+    if (WSAConnectByNameA(client, "127.0.0.1", portstr,
+        &llen, &laddr, &rlen, &raddr, null, null) == 0) { rc = E_BATCHJ; return; }
+    g_bj_step.store(7, .release);
+    if (rlen < @sizeOf(SockAddrIn)) { rc = E_BATCHJ; return; }
+    g_bj_step.store(8, .release);
+    if (raddr.family != AF_INET or raddr.addr != 0x0100007F) { rc = E_BATCHJ; return; }
+
+    g_bj_step.store(9, .release);
+    const accepted = accept(listener, null, null);
+    if (accepted == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+    defer _ = closesocket(accepted);
+
+    // WSARecvEx：另一 fiber 延迟 200ms 再发；若收包占住 machine 线程就会卡死。
+    g_delay_sock = client;
+    g_delay_ms = 200;
+    g_delay_done.store(0, .release);
+    if (crn_post(delayedSend, null) <= 0) { rc = E_BATCHJ; return; }
+    var exbuf: [5]u8 = undefined;
+    var exflags: c_int = 0;
+    g_bj_step.store(10, .release);
+    const t0 = nowMs();
+    const exrv = WSARecvEx(accepted, @ptrCast(&exbuf), 5, &exflags);
+    const exerr = WSAGetLastError();
+    const dt = nowMs() -% t0;
+    if (exrv == 5) {
+        if (dt < 150) { g_bj_step.store(102, .release); rc = E_BATCHJ; return; }
+        g_bj_step.store(11, .release);
+        if (!std.mem.eql(u8, exbuf[0..], "delay")) { rc = E_BATCHJ; return; }
+    } else if (exrv == -1 and exerr == 0) {
+        // wine 的 mswsock!WSARecvEx 是未实现 stub：固定返回 -1 且不设错误。
+        std.debug.print("WINPROBE batchj: WSARecvEx stub(-1,err=0)，跳过（wine 平台差异）\n", .{});
+    } else {
+        g_bj_step.store(101, .release); rc = E_BATCHJ; return;
+    }
+    // 等延迟发送完成，避免复用 g_delay_* 时把数据发到下一对 socket。
+    if (!spinUntil(&g_delay_done, 1, 5000)) { g_bj_step.store(104, .release); rc = E_BATCHJ; return; }
+
+    // 第二对 socket 专用于 WSARecvMsg（避免 WSARecvEx stub 遗留的数据）。
+    g_bj_step.store(12, .release);
+    const l2 = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED);
+    if (l2 == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+    defer _ = closesocket(l2);
+    var sa2: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    sa2.family = @intCast(AF_INET);
+    sa2.addr = 0x0100007F;
+    if (bind(l2, &sa2, SA_LEN) != 0) { rc = E_BATCHJ; return; }
+    if (listen(l2, 1) != 0) { rc = E_BATCHJ; return; }
+    var sl2: c_int = SA_LEN;
+    if (getsockname(l2, &sa2, &sl2) != 0) { rc = E_BATCHJ; return; }
+    const c2 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (c2 == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+    defer _ = closesocket(c2);
+    if (connect(c2, &sa2, SA_LEN) != 0) { rc = E_BATCHJ; return; }
+    const a2 = accept(l2, null, null);
+    if (a2 == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+    defer _ = closesocket(a2);
+
+    // WSARecvMsg：经 WSAIoctl 取址（detour 应换成本进程的可挂起版本）。
+    var msgfn_raw: ?*anyopaque = null;
+    var got: c_ulong = 0;
+    const wsaid = WSAID_WSARECVMSG;
+    g_bj_step.store(13, .release);
+    if (WSAIoctl(a2, SIO_GET_EXTENSION_FUNCTION_POINTER,
+        @ptrCast(&wsaid), @sizeOf(Guid),
+        @ptrCast(&msgfn_raw), @sizeOf(?*anyopaque), &got, null, null) == 0 and msgfn_raw != null)
+    {
+        const msgfn: WSARecvMsgFn = @ptrCast(@alignCast(msgfn_raw.?));
+        g_delay_sock = c2;
+        g_delay_ms = 200;
+        g_delay_done.store(0, .release);
+        if (crn_post(delayedSend, null) <= 0) { rc = E_BATCHJ; return; }
+        var mb: [5]u8 = undefined;
+        var mbuf = [1]WSABUF{.{ .len = 5, .buf = @ptrCast(&mb) }};
+        var msg = WSAMSG{
+            .name = null, .namelen = 0, .lpBuffers = &mbuf, .dwBufferCount = 1,
+            .Control = .{ .len = 0, .buf = null }, .dwFlags = 0,
+        };
+        var nread: c_ulong = 0;
+        g_bj_step.store(14, .release);
+        const t1 = nowMs();
+        const rv = msgfn(a2, &msg, &nread, null, null);
+        const dt1 = nowMs() -% t1;
+        if (rv != 0 or nread != 5 or dt1 < 150) { rc = E_BATCHJ; return; }
+        g_bj_step.store(20, .release);
+        if (!std.mem.eql(u8, mb[0..], "delay")) { rc = E_BATCHJ; return; }
+    } else {
+        std.debug.print("WINPROBE batchj: WSARecvMsg 扩展不可用，跳过（平台差异）\n", .{});
+    }
+    if (!spinUntil(&g_delay_done, 1, 5000)) { g_bj_step.store(105, .release); rc = E_BATCHJ; return; }
+
+    // WSAConnectByNameW（W 版）
+    g_bj_step.store(15, .release);
+    const clientw = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (clientw == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+    defer _ = closesocket(clientw);
+    setBlocking(clientw);
+    var wport: [8]u16 = std.mem.zeroes([8]u16);
+    var wi: usize = 0;
+    for (pbuf[0..plen]) |ch| { wport[wi] = ch; wi += 1; }
+    wport[wi] = 0;
+    const wnode = std.unicode.utf8ToUtf16LeStringLiteral("127.0.0.1");
+    var llen2: c_ulong = @sizeOf(SockAddrIn);
+    var rlen2: c_ulong = @sizeOf(SockAddrIn);
+    var laddr2: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    var raddr2: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    g_bj_step.store(16, .release);
+    if (WSAConnectByNameW(clientw, wnode, @ptrCast(&wport),
+        &llen2, &laddr2, &rlen2, &raddr2, null, null) == 0) { rc = E_BATCHJ; return; }
+    g_bj_step.store(17, .release);
+    if (raddr2.family != AF_INET or raddr2.addr != 0x0100007F) { rc = E_BATCHJ; return; }
+    g_bj_step.store(18, .release);
+    const accepted2 = accept(listener, null, null);
+    if (accepted2 == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+    _ = closesocket(accepted2);
+
+    // WSAConnectByList：wine 无此导出，动态解析；缺失时跳过（真 Windows 会测到）。
+    const ws2dll = std.unicode.utf8ToUtf16LeStringLiteral("ws2_32.dll");
+    if (GetModuleHandleW(ws2dll)) |hm| {
+        if (GetProcAddress(hm, "WSAConnectByList")) |p| {
+            const listfn: *const fn (usize, *SocketAddressList, *c_ulong, ?*SockAddrIn,
+                *c_ulong, ?*SockAddrIn, ?*const TimeVal, ?*anyopaque) callconv(.winapi) c_int =
+                @ptrCast(@alignCast(p));
+            const clientl = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (clientl == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+            defer _ = closesocket(clientl);
+            setBlocking(clientl);
+            var sa_remote = sa;
+            var sal = SocketAddressList{
+                .iAddressCount = 1,
+                .Address = [_]SocketAddress{.{
+                    .lpSockaddr = @ptrCast(&sa_remote),
+                    .iSockaddrLength = SA_LEN,
+                }},
+            };
+            var llen3: c_ulong = @sizeOf(SockAddrIn);
+            var rlen3: c_ulong = @sizeOf(SockAddrIn);
+            var laddr3: SockAddrIn = std.mem.zeroes(SockAddrIn);
+            var raddr3: SockAddrIn = std.mem.zeroes(SockAddrIn);
+            g_bj_step.store(19, .release);
+            if (listfn(clientl, &sal, &llen3, &laddr3, &rlen3, &raddr3, null, null) == 0) {
+                rc = E_BATCHJ;
+                return;
+            }
+            g_bj_step.store(20, .release);
+            const accepted3 = accept(listener, null, null);
+            if (accepted3 == INVALID_SOCKET) { rc = E_BATCHJ; return; }
+            _ = closesocket(accepted3);
+        } else {
+            std.debug.print("WINPROBE batchj: WSAConnectByList 不可用，跳过（平台差异）\n", .{});
+        }
+    }
+}
+
+fn caseBatchJ() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    // wine：ByNameA/W + WSAIoctl + WSARecvEx = 45；真 Windows 多 ByList = 46。
+    if (ready < 45) die("Batch J hook 未装齐 (hooks={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    _ = postWorker(workerBatchJ, 64 * 1024);
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("batchj worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("batchj 校验失败 code={d} step={d}", .{ st, g_bj_step.load(.acquire) });
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE batchj: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
+fn workerBlockIo(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    var rd: usize = 0;
+    var wr: usize = 0;
+    if (CreatePipe(&rd, &wr, null, 0) == 0) { rc = E_BLOCKIO; return; }
+    defer _ = CloseHandle(rd);
+    defer _ = CloseHandle(wr);
+
+    g_pipe_wr = wr;
+    g_delay_ms = 200;
+    if (crn_post(pipeWriter, null) <= 0) { rc = E_BLOCKIO; return; }
+
+    var pb: [5]u8 = undefined;
+    var pn: u32 = 0;
+    const t0 = nowMs();
+    if (ReadFile(rd, @ptrCast(&pb), 5, &pn, null) == 0) { rc = E_BLOCKIO; return; }
+    const dt = nowMs() -% t0;
+    if (pn != 5 or dt < 150) { rc = E_BLOCKIO; return; }
+    if (!std.mem.eql(u8, pb[0..], "pipe!")) { rc = E_BLOCKIO; return; }
+
+    var avail: u32 = 0;
+    if (PeekNamedPipe(rd, null, 0, null, &avail, null) == 0) { rc = E_BLOCKIO; return; }
+    if (FlushFileBuffers(wr) == 0) { rc = E_BLOCKIO; return; }
+
+    const tmp = "crnwinprobe.tmp";
+    const fh = CreateFileA(tmp, GENERIC_WRITE, 0, null, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null);
+    if (fh == INVALID_HANDLE_VALUE) { rc = E_BLOCKIO; return; }
+    _ = CloseHandle(fh);
+    defer _ = DeleteFileA(tmp);
+    var fd: FindData = std.mem.zeroes(FindData);
+    const ffind = FindFirstFileA(tmp, &fd);
+    if (ffind == INVALID_HANDLE_VALUE) { rc = E_BLOCKIO; return; }
+    _ = FindClose(ffind);
+}
+
+fn caseBlockIo() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    // wine：45（Batch J）+ 22（kernel32）+ 3（ws2_32 命名空间）= 70
+    if (ready < 70) die("非 socket hook 未装齐 (hooks={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    _ = postWorker(workerBlockIo, 64 * 1024);
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("blockio worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("blockio 校验失败 code={d}", .{st});
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE blockio: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
 fn caseOverflow() noreturn {
     std.debug.print("WINPROBE overflow: 期望进程退出码 70\n", .{});
     _ = postWorker(workerOverflow, OVF_STK);
@@ -1215,6 +1590,10 @@ pub fn main() void {
         caseDns();
     } else if (std.mem.eql(u8, name, "dnsrev")) {
         caseDnsRev();
+    } else if (std.mem.eql(u8, name, "batchj")) {
+        caseBatchJ();
+    } else if (std.mem.eql(u8, name, "blockio")) {
+        caseBlockIo();
     } else if (std.mem.eql(u8, name, "overflow")) {
         caseOverflow();
     } else if (std.mem.eql(u8, name, "all")) {
@@ -1224,7 +1603,7 @@ pub fn main() void {
         std.debug.print("WINPROBE: grow/shrink/gc PASS；开始 overflow\n", .{});
         caseOverflow();
     } else {
-        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|sleep|evselect|crtfd|dns|dnsrev|overflow|all）", .{name});
+        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|sleep|evselect|crtfd|dns|dnsrev|batchj|blockio|overflow|all）", .{name});
     }
 
     std.debug.print("WINPROBE: PASS ({s})\n", .{name});
