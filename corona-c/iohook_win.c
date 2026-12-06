@@ -51,6 +51,13 @@ typedef int    (__cdecl *crn_pfn_write)(int, const void *, unsigned int);
 typedef int    (__cdecl *crn_pfn_close)(int);
 typedef int    (WSAAPI *crn_pfn_select)(int, fd_set *, fd_set *, fd_set *, const struct timeval *);
 typedef int    (WSAAPI *crn_pfn_wsapoll)(WSAPOLLFD *, ULONG, INT);
+typedef SOCKET (WSAAPI *crn_pfn_wsasocketa)(int, int, int, LPWSAPROTOCOL_INFOA, GROUP, DWORD);
+typedef SOCKET (WSAAPI *crn_pfn_wsasocketw)(int, int, int, LPWSAPROTOCOL_INFOW, GROUP, DWORD);
+typedef int    (WSAAPI *crn_pfn_wsarecv)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef int    (WSAAPI *crn_pfn_wsasend)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef int    (WSAAPI *crn_pfn_wsarecvfrom)(SOCKET, LPWSABUF, DWORD, LPDWORD, LPDWORD, struct sockaddr *, LPINT, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef int    (WSAAPI *crn_pfn_wsasendto)(SOCKET, LPWSABUF, DWORD, LPDWORD, DWORD, const struct sockaddr *, int, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
+typedef int    (WSAAPI *crn_pfn_wsasendmsg)(SOCKET, LPWSAMSG, DWORD, LPDWORD, LPWSAOVERLAPPED, LPWSAOVERLAPPED_COMPLETION_ROUTINE);
 
 static crn_pfn_socket      p_socket      = NULL;
 static crn_pfn_connect     p_connect     = NULL;
@@ -64,6 +71,13 @@ static crn_pfn_closesocket p_closesocket = NULL;
 static crn_pfn_ioctlsocket p_ioctlsocket = NULL;
 static crn_pfn_select      p_select      = NULL;
 static crn_pfn_wsapoll     p_wsapoll     = NULL;
+static crn_pfn_wsasocketa  p_wsasocketa  = NULL;
+static crn_pfn_wsasocketw  p_wsasocketw  = NULL;
+static crn_pfn_wsarecv     p_wsarecv     = NULL;
+static crn_pfn_wsasend     p_wsasend     = NULL;
+static crn_pfn_wsarecvfrom p_wsarecvfrom = NULL;
+static crn_pfn_wsasendto   p_wsasendto   = NULL;
+static crn_pfn_wsasendmsg  p_wsasendmsg  = NULL;
 static crn_pfn_read        p__read       = NULL;
 static crn_pfn_write       p__write      = NULL;
 static crn_pfn_close       p__close      = NULL;
@@ -117,6 +131,14 @@ static SOCKET ws_find_low(uint32_t low) {
     }
     ws_unlock();
     return ret;
+}
+
+/* 归一化：调用方传下来的 SOCKET 可能只在低 32 位有效（跨 DLL/CRT 的 fd），
+ * 统一换成登记表里的完整句柄；未登记的原样返回。 */
+static SOCKET ws_map_sock(SOCKET s) {
+    if (s == INVALID_SOCKET) return s;
+    SOCKET real = ws_find_low((uint32_t)(uintptr_t)s);
+    return real != INVALID_SOCKET ? real : s;
 }
 
 static int ws_user_nb(SOCKET s) {
@@ -173,8 +195,25 @@ static SOCKET WSAAPI det_socket(int af, int type, int protocol) {
     return s;
 }
 
+static SOCKET WSAAPI det_wsasocketa(int af, int type, int protocol,
+                                    LPWSAPROTOCOL_INFOA info, GROUP group, DWORD flags) {
+    InterlockedIncrement(&g_hook_hits);
+    SOCKET s = p_wsasocketa(af, type, protocol, info, group, flags);
+    if (s != INVALID_SOCKET && crn_in_procer()) ws_ensure(s);
+    return s;
+}
+
+static SOCKET WSAAPI det_wsasocketw(int af, int type, int protocol,
+                                    LPWSAPROTOCOL_INFOW info, GROUP group, DWORD flags) {
+    InterlockedIncrement(&g_hook_hits);
+    SOCKET s = p_wsasocketw(af, type, protocol, info, group, flags);
+    if (s != INVALID_SOCKET && crn_in_procer()) ws_ensure(s);
+    return s;
+}
+
 static int WSAAPI det_connect(SOCKET s, const struct sockaddr *name, int namelen) {
     InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
     if (!crn_in_procer()) return p_connect(s, name, namelen);
     ws_ensure(s);
     if (ws_user_nb(s)) return p_connect(s, name, namelen);
@@ -201,6 +240,7 @@ static int WSAAPI det_connect(SOCKET s, const struct sockaddr *name, int namelen
 
 static SOCKET WSAAPI det_accept(SOCKET s, struct sockaddr *addr, int *addrlen) {
     InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
     if (!crn_in_procer()) return p_accept(s, addr, addrlen);
     ws_ensure(s);
     if (ws_user_nb(s)) return p_accept(s, addr, addrlen);
@@ -274,42 +314,139 @@ static int det_sendto_impl(SOCKET s, const char *buf, int len, int flags,
 
 static int WSAAPI det_recv(SOCKET s, char *buf, int len, int flags) {
     InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
     return det_recv_impl(s, buf, len, flags);
 }
 
 static int WSAAPI det_send(SOCKET s, const char *buf, int len, int flags) {
     InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
     return det_send_impl(s, buf, len, flags);
 }
 
 static int WSAAPI det_recvfrom(SOCKET s, char *buf, int len, int flags,
                                struct sockaddr *from, int *fromlen) {
     InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
     return det_recvfrom_impl(s, buf, len, flags, from, fromlen);
 }
 
 static int WSAAPI det_sendto(SOCKET s, const char *buf, int len, int flags,
                              const struct sockaddr *to, int tolen) {
     InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
     return det_sendto_impl(s, buf, len, flags, to, tolen);
+}
+
+/* ---- WSA 同步收发：仅 lpOverlapped/lpCompletionRoutine 均为空才挂起重试；
+ * 带 overlapped 或完成例程属于 IOCP 模型，原样透传。 ---- */
+static int WSAAPI det_wsarecv(SOCKET s, LPWSABUF bufs, DWORD nbufs, LPDWORD nread,
+                              LPDWORD flags, LPWSAOVERLAPPED ov,
+                              LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer()) return p_wsarecv(s, bufs, nbufs, nread, flags, ov, cr);
+    ws_ensure(s);
+    if (ws_user_nb(s) || ov != NULL || cr != NULL)
+        return p_wsarecv(s, bufs, nbufs, nread, flags, ov, cr);
+
+    for (;;) {
+        if (p_wsarecv(s, bufs, nbufs, nread, flags, ov, cr) == 0) return 0;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return SOCKET_ERROR;
+        ws_yield(s, YIELD_TYPE_RECV);
+    }
+}
+
+static int WSAAPI det_wsasend(SOCKET s, LPWSABUF bufs, DWORD nbufs, LPDWORD nsent,
+                              DWORD flags, LPWSAOVERLAPPED ov,
+                              LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer()) return p_wsasend(s, bufs, nbufs, nsent, flags, ov, cr);
+    ws_ensure(s);
+    if (ws_user_nb(s) || ov != NULL || cr != NULL)
+        return p_wsasend(s, bufs, nbufs, nsent, flags, ov, cr);
+
+    for (;;) {
+        /* 返回 0 即成功，含部分发送（*nsent < 总长）；不循环重发。 */
+        if (p_wsasend(s, bufs, nbufs, nsent, flags, ov, cr) == 0) return 0;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return SOCKET_ERROR;
+        ws_yield(s, YIELD_TYPE_SEND);
+    }
+}
+
+static int WSAAPI det_wsarecvfrom(SOCKET s, LPWSABUF bufs, DWORD nbufs, LPDWORD nread,
+                                  LPDWORD flags, struct sockaddr *from, LPINT fromlen,
+                                  LPWSAOVERLAPPED ov,
+                                  LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer())
+        return p_wsarecvfrom(s, bufs, nbufs, nread, flags, from, fromlen, ov, cr);
+    ws_ensure(s);
+    if (ws_user_nb(s) || ov != NULL || cr != NULL)
+        return p_wsarecvfrom(s, bufs, nbufs, nread, flags, from, fromlen, ov, cr);
+
+    for (;;) {
+        if (p_wsarecvfrom(s, bufs, nbufs, nread, flags, from, fromlen, ov, cr) == 0) return 0;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return SOCKET_ERROR;
+        ws_yield(s, YIELD_TYPE_RECVFROM);
+    }
+}
+
+static int WSAAPI det_wsasendto(SOCKET s, LPWSABUF bufs, DWORD nbufs, LPDWORD nsent,
+                                DWORD flags, const struct sockaddr *to, int tolen,
+                                LPWSAOVERLAPPED ov,
+                                LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer())
+        return p_wsasendto(s, bufs, nbufs, nsent, flags, to, tolen, ov, cr);
+    ws_ensure(s);
+    if (ws_user_nb(s) || ov != NULL || cr != NULL)
+        return p_wsasendto(s, bufs, nbufs, nsent, flags, to, tolen, ov, cr);
+
+    for (;;) {
+        if (p_wsasendto(s, bufs, nbufs, nsent, flags, to, tolen, ov, cr) == 0) return 0;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return SOCKET_ERROR;
+        ws_yield(s, YIELD_TYPE_SENDTO);
+    }
+}
+
+static int WSAAPI det_wsasendmsg(SOCKET s, LPWSAMSG msg, DWORD flags, LPDWORD nsent,
+                                 LPWSAOVERLAPPED ov,
+                                 LPWSAOVERLAPPED_COMPLETION_ROUTINE cr) {
+    InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
+    if (!crn_in_procer()) return p_wsasendmsg(s, msg, flags, nsent, ov, cr);
+    ws_ensure(s);
+    if (ws_user_nb(s) || ov != NULL || cr != NULL)
+        return p_wsasendmsg(s, msg, flags, nsent, ov, cr);
+
+    for (;;) {
+        if (p_wsasendmsg(s, msg, flags, nsent, ov, cr) == 0) return 0;
+        if (WSAGetLastError() != WSAEWOULDBLOCK) return SOCKET_ERROR;
+        ws_yield(s, YIELD_TYPE_SENDMSG);
+    }
 }
 
 static int WSAAPI det_closesocket(SOCKET s) {
     InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
     ws_remove(s);
     return p_closesocket(s);
 }
 
 static int WSAAPI det_ioctlsocket(SOCKET s, long cmd, u_long *argp) {
     InterlockedIncrement(&g_hook_hits);
+    s = ws_map_sock(s);
     if (cmd == FIONBIO && argp != NULL) ws_set_user_nb(s, *argp != 0);
     return p_ioctlsocket(s, cmd, argp);
 }
 
 static int WSAAPI det_shutdown(SOCKET s, int how) {
     InterlockedIncrement(&g_hook_hits);
-    SOCKET real = ws_find_low((uint32_t)(uintptr_t)s);
-    if (real != INVALID_SOCKET) s = real;
+    s = ws_map_sock(s);
     return p_shutdown(s, how);
 }
 
@@ -492,6 +629,15 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "ioctlsocket", (void *)det_ioctlsocket, (void **)&p_ioctlsocket);
     crn_try_hook(L"ws2_32.dll", "select",      (void *)det_select,      (void **)&p_select);
     crn_try_hook(L"ws2_32.dll", "WSAPoll",     (void *)det_wsapoll,     (void **)&p_wsapoll);
+    crn_try_hook(L"ws2_32.dll", "WSASocketA",  (void *)det_wsasocketa,  (void **)&p_wsasocketa);
+    crn_try_hook(L"ws2_32.dll", "WSASocketW",  (void *)det_wsasocketw,  (void **)&p_wsasocketw);
+    crn_try_hook(L"ws2_32.dll", "WSARecv",     (void *)det_wsarecv,     (void **)&p_wsarecv);
+    crn_try_hook(L"ws2_32.dll", "WSASend",     (void *)det_wsasend,     (void **)&p_wsasend);
+    crn_try_hook(L"ws2_32.dll", "WSARecvFrom", (void *)det_wsarecvfrom, (void **)&p_wsarecvfrom);
+    crn_try_hook(L"ws2_32.dll", "WSASendTo",   (void *)det_wsasendto,   (void **)&p_wsasendto);
+    crn_try_hook(L"ws2_32.dll", "WSASendMsg",  (void *)det_wsasendmsg,  (void **)&p_wsasendmsg);
+    /* WSARecvMsg 不是 ws2_32 的导出：需 WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER,
+     * WSAID_WSARECVMSG) 取函数指针，无法用 MH_CreateHookApi 安装，跳过。 */
 
     crn_try_hook_crt("_read",  (void *)det__read,  (void **)&p__read);
     crn_try_hook_crt("_write", (void *)det__write, (void **)&p__write);

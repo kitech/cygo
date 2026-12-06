@@ -11,6 +11,7 @@
 //!   gc        park 的 fiber 栈上指针是唯一引用，GC_gcollect 后对象仍存活
 //!   echo      fiber 内用 POSIX 名字 socket/connect/accept/read/write/close 做回环 echo
 //!   multifd   fiber 内用 select / WSAPoll 同时等两个 socket（可读+可写），验证多 fd
+//!   wsa       fiber 内用 WSASocketA/W + WSASend/WSARecv/WSASendTo/WSARecvFrom/WSASendMsg 回环
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
 //!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
 //!
@@ -94,6 +95,26 @@ extern "ws2_32" fn select(nfds: c_int, readfds: ?*FdSet, writefds: ?*FdSet,
     exceptfds: ?*FdSet, timeout: ?*const TimeVal) callconv(.winapi) c_int;
 extern "ws2_32" fn WSAPoll(fds: [*]WSAPollFd, nfds: c_ulong, timeout: c_int) callconv(.winapi) c_int;
 
+// WSA 同步收发（wsa 用例）
+extern "ws2_32" fn WSASocketA(af: c_int, typ: c_int, protocol: c_int,
+    lpProtocolInfo: ?*anyopaque, g: c_uint, flags: c_ulong) callconv(.winapi) usize;
+extern "ws2_32" fn WSASocketW(af: c_int, typ: c_int, protocol: c_int,
+    lpProtocolInfo: ?*anyopaque, g: c_uint, flags: c_ulong) callconv(.winapi) usize;
+extern "ws2_32" fn WSARecv(s: usize, bufs: [*]WSABUF, nbufs: c_ulong,
+    nread: *c_ulong, flags: *c_ulong, ov: ?*anyopaque,
+    cr: ?*anyopaque) callconv(.winapi) c_int;
+extern "ws2_32" fn WSASend(s: usize, bufs: [*]WSABUF, nbufs: c_ulong,
+    nsent: *c_ulong, flags: c_ulong, ov: ?*anyopaque,
+    cr: ?*anyopaque) callconv(.winapi) c_int;
+extern "ws2_32" fn WSARecvFrom(s: usize, bufs: [*]WSABUF, nbufs: c_ulong,
+    nread: *c_ulong, flags: *c_ulong, from: ?*SockAddrIn, fromlen: *c_int,
+    ov: ?*anyopaque, cr: ?*anyopaque) callconv(.winapi) c_int;
+extern "ws2_32" fn WSASendTo(s: usize, bufs: [*]WSABUF, nbufs: c_ulong,
+    nsent: *c_ulong, flags: c_ulong, to: *const SockAddrIn, tolen: c_int,
+    ov: ?*anyopaque, cr: ?*anyopaque) callconv(.winapi) c_int;
+extern "ws2_32" fn WSASendMsg(s: usize, msg: *WSAMSG, flags: c_ulong,
+    nsent: *c_ulong, ov: ?*anyopaque, cr: ?*anyopaque) callconv(.winapi) c_int;
+
 // POSIX 名字：mingw 里 read/write/close 链接到 UCRT 的 _read/_write/_close，
 // 由 iohook_win.c 的进程内 hook 截获。
 extern "c" fn read(fd: c_int, buf: ?*anyopaque, count: c_uint) c_int;
@@ -124,6 +145,7 @@ const E_CANARY: u32 = 2;
 const E_GC: u32 = 3;
 const E_ECHO: u32 = 4;
 const E_MULTIFD: u32 = 5;
+const E_WSA: u32 = 6;
 
 const SNAP_CAP: usize = 64;
 
@@ -165,6 +187,20 @@ const WSAPollFd = extern struct {
 };
 const POLLIN: c_short = 0x0100;
 const POLLOUT: c_short = 0x0010;
+
+// WSABUF / WSAMSG（WSA 同步收发）
+const WSABUF = extern struct {
+    len: c_ulong,
+    buf: ?[*]u8,
+};
+const WSAMSG = extern struct {
+    name: ?*SockAddrIn,
+    namelen: c_int,
+    lpBuffers: [*]WSABUF,
+    dwBufferCount: c_ulong,
+    Control: WSABUF,
+    dwFlags: c_ulong,
+};
 
 var g_stage = std.atomic.Value(u32).init(STAGE_IDLE);
 var g_gc_done = std.atomic.Value(u32).init(0);
@@ -454,6 +490,103 @@ fn workerMultiFd(_: voidptr) callconv(.c) void {
     if (!std.mem.eql(u8, buf[0..], out[0..])) { rc = E_MULTIFD; return; }
 }
 
+fn workerWsa(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    // TCP：监听用 WSASocketA，客户端用 WSASocketW（两者都应登记进 SOCKET 集合）。
+    const listener = WSASocketA(AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, 0);
+    if (listener == INVALID_SOCKET) { rc = E_WSA; return; }
+    defer _ = closesocket(listener);
+    var sa: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    sa.family = @intCast(AF_INET);
+    sa.addr = 0x0100007F;
+    if (bind(listener, &sa, SA_LEN) != 0) { rc = E_WSA; return; }
+    if (listen(listener, 1) != 0) { rc = E_WSA; return; }
+    var slen: c_int = SA_LEN;
+    if (getsockname(listener, &sa, &slen) != 0) { rc = E_WSA; return; }
+
+    const client = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, 0);
+    if (client == INVALID_SOCKET) { rc = E_WSA; return; }
+    defer _ = closesocket(client);
+    if (connect(client, &sa, SA_LEN) != 0) { rc = E_WSA; return; }
+    const accepted = accept(listener, null, null);
+    if (accepted == INVALID_SOCKET) { rc = E_WSA; return; }
+    defer _ = closesocket(accepted);
+
+    // WSASend / WSARecv（同步、非 overlapped）
+    var out: [5]u8 = .{ 'h', 'e', 'l', 'l', 'o' };
+    var sbuf = [1]WSABUF{.{ .len = 5, .buf = @ptrCast(&out) }};
+    var nsent: c_ulong = 0;
+    if (WSASend(client, &sbuf, 1, &nsent, 0, null, null) != 0) { rc = E_WSA; return; }
+    if (nsent != 5) { rc = E_WSA; return; }
+
+    var in: [5]u8 = undefined;
+    var got: usize = 0;
+    while (got < 5) {
+        var rbuf = [1]WSABUF{.{ .len = @intCast(5 - got), .buf = @ptrCast(&in[got]) }};
+        var nread: c_ulong = 0;
+        var rflags: c_ulong = 0;
+        if (WSARecv(accepted, &rbuf, 1, &nread, &rflags, null, null) != 0) { rc = E_WSA; return; }
+        if (nread == 0) { rc = E_WSA; return; }
+        got += @intCast(nread);
+    }
+    if (!std.mem.eql(u8, in[0..], out[0..])) { rc = E_WSA; return; }
+
+    // UDP：WSASendTo / WSARecvFrom
+    const usrv = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (usrv == INVALID_SOCKET) { rc = E_WSA; return; }
+    defer _ = closesocket(usrv);
+    var usa: SockAddrIn = std.mem.zeroes(SockAddrIn);
+    usa.family = @intCast(AF_INET);
+    usa.addr = 0x0100007F;
+    if (bind(usrv, &usa, SA_LEN) != 0) { rc = E_WSA; return; }
+    var ulen: c_int = SA_LEN;
+    if (getsockname(usrv, &usa, &ulen) != 0) { rc = E_WSA; return; }
+
+    const ucli = WSASocketW(AF_INET, SOCK_DGRAM, IPPROTO_UDP, null, 0, 0);
+    if (ucli == INVALID_SOCKET) { rc = E_WSA; return; }
+    defer _ = closesocket(ucli);
+    var udp_out: [5]u8 = .{ 'w', 'o', 'r', 'l', 'd' };
+    var usbuf = [1]WSABUF{.{ .len = 5, .buf = @ptrCast(&udp_out) }};
+    var usent: c_ulong = 0;
+    if (WSASendTo(ucli, &usbuf, 1, &usent, 0, &usa, SA_LEN, null, null) != 0) { rc = E_WSA; return; }
+    if (usent != 5) { rc = E_WSA; return; }
+
+    var udp_in: [5]u8 = undefined;
+    var urbuf = [1]WSABUF{.{ .len = 5, .buf = @ptrCast(&udp_in) }};
+    var uren: c_ulong = 0;
+    var urflags: c_ulong = 0;
+    var from: SockAddrIn = undefined;
+    var flen: c_int = SA_LEN;
+    if (WSARecvFrom(usrv, &urbuf, 1, &uren, &urflags, &from, &flen, null, null) != 0) { rc = E_WSA; return; }
+    if (uren != 5) { rc = E_WSA; return; }
+    if (!std.mem.eql(u8, udp_in[0..], udp_out[0..])) { rc = E_WSA; return; }
+
+    // WSASendMsg（UDP，同步）
+    var msg_out: [5]u8 = .{ 'm', 's', 'g', '!', '!' };
+    var mbuf = [1]WSABUF{.{ .len = 5, .buf = @ptrCast(&msg_out) }};
+    var msg = WSAMSG{
+        .name = &usa,
+        .namelen = SA_LEN,
+        .lpBuffers = &mbuf,
+        .dwBufferCount = 1,
+        .Control = .{ .len = 0, .buf = null },
+        .dwFlags = 0,
+    };
+    var msent: c_ulong = 0;
+    if (WSASendMsg(ucli, &msg, 0, &msent, null, null) != 0) { rc = E_WSA; return; }
+    if (msent != 5) { rc = E_WSA; return; }
+
+    var msg_in: [5]u8 = undefined;
+    var mflen: c_int = SA_LEN;
+    if (recvfrom(usrv, @ptrCast(&msg_in), 5, 0, &from, &mflen) != 5) { rc = E_WSA; return; }
+    if (!std.mem.eql(u8, msg_in[0..], msg_out[0..])) { rc = E_WSA; return; }
+}
+
 // 收集器 fiber：在已注册 GC 的 fiber 线程上跑 stop-world GC。
 // want_noise!=null 时，GC 之后用同尺寸块覆盖可能被回收的 64B 槽位，
 // 若对象真的被回收，worker 的悬垂指针会读到 0x5A 而不是 0xA5。
@@ -599,6 +732,20 @@ fn caseMultiFd() void {
     std.debug.print("WINPROBE multifd: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
 }
 
+fn caseWsa() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    if (ready < 22) die("WSA 同步收发 hook 未装齐 (hooks={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    _ = postWorker(workerWsa, 0);
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("wsa worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("wsa 校验失败 code={d}", .{st});
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE wsa: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
 fn caseOverflow() noreturn {
     std.debug.print("WINPROBE overflow: 期望进程退出码 70\n", .{});
     _ = postWorker(workerOverflow, OVF_STK);
@@ -638,6 +785,8 @@ pub fn main() void {
         caseEcho();
     } else if (std.mem.eql(u8, name, "multifd")) {
         caseMultiFd();
+    } else if (std.mem.eql(u8, name, "wsa")) {
+        caseWsa();
     } else if (std.mem.eql(u8, name, "overflow")) {
         caseOverflow();
     } else if (std.mem.eql(u8, name, "all")) {
@@ -647,7 +796,7 @@ pub fn main() void {
         std.debug.print("WINPROBE: grow/shrink/gc PASS；开始 overflow\n", .{});
         caseOverflow();
     } else {
-        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|overflow|all）", .{name});
+        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|overflow|all）", .{name});
     }
 
     std.debug.print("WINPROBE: PASS ({s})\n", .{name});
