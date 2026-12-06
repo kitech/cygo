@@ -16,6 +16,7 @@
 //!   evselect  WSAEventSelect 隐式非阻塞后，同步 recv 立即返回 WSAEWOULDBLOCK
 //!   crtfd     fiber 内 _open_osfhandle/_dup/_dup2 包装 socket，read/write/close 透明回环
 //!   dns       gethostbyname 返回 fiber 私有 hostent（经同步 getaddrinfo）；getaddrinfo/freeaddrinfo 成对透传
+//!   dnsrev    GetAddrInfoW 数字往返（透传）；gethostbyaddr 反向解析非 NULL 时校验 fiber 私有副本
 //!   overflow  越过最大栈，期望进程以 70 退出（Windows VEH -> ExitProcess(70)）
 //!   缺省/all   依次跑 grow、shrink、gc，最后跑 overflow（成功即退出 70）
 //!
@@ -138,6 +139,12 @@ extern "ws2_32" fn getaddrinfo(node: ?[*:0]const u8, service: ?[*:0]const u8,
     hints: ?*const AddrInfo, res: *?*AddrInfo) callconv(.winapi) c_int;
 extern "ws2_32" fn freeaddrinfo(res: ?*AddrInfo) callconv(.winapi) void;
 
+// DNS 反向/宽字符（dnsrev 用例）
+extern "ws2_32" fn gethostbyaddr(addr: [*]const u8, len: c_int, typ: c_int) callconv(.winapi) ?*HostEnt;
+extern "ws2_32" fn GetAddrInfoW(node: ?[*:0]const u16, service: ?[*:0]const u16,
+    hints: ?*const AddrInfoW, res: *?*AddrInfoW) callconv(.winapi) c_int;
+extern "ws2_32" fn FreeAddrInfoW(res: ?*AddrInfoW) callconv(.winapi) void;
+
 // POSIX 名字：mingw 里 read/write/close 链接到 UCRT 的 _read/_write/_close，
 // 由 iohook_win.c 的进程内 hook 截获。
 extern "c" fn read(fd: c_int, buf: ?*anyopaque, count: c_uint) c_int;
@@ -176,6 +183,7 @@ const E_SLEEP: u32 = 7;
 const E_EVSELECT: u32 = 8;
 const E_CRTFD: u32 = 9;
 const E_DNS: u32 = 10;
+const E_DNSREV: u32 = 11;
 
 const SNAP_CAP: usize = 64;
 
@@ -218,6 +226,17 @@ const AddrInfo = extern struct {
     ai_canonname: ?[*:0]u8,
     ai_addr: ?*anyopaque,
     ai_next: ?*AddrInfo,
+};
+
+const AddrInfoW = extern struct {
+    ai_flags: c_int,
+    ai_family: c_int,
+    ai_socktype: c_int,
+    ai_protocol: c_int,
+    ai_addrlen: usize,
+    ai_canonname: ?[*:0]u16,
+    ai_addr: ?*anyopaque,
+    ai_next: ?*AddrInfoW,
 };
 
 const SA_LEN: c_int = @intCast(@sizeOf(SockAddrIn));
@@ -1067,6 +1086,59 @@ fn caseDns() void {
     std.debug.print("WINPROBE dns: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
 }
 
+fn workerDnsRev(_: voidptr) callconv(.c) void {
+    var rc: u32 = 0;
+    defer {
+        if (rc != 0) setStatus(rc);
+        g_stage.store(STAGE_DONE, .release);
+    }
+
+    // 1) GetAddrInfoW 纯透传：数字地址 + AI_NUMERICHOST 同步完成，FreeAddrInfoW 回收
+    var resw: ?*AddrInfoW = null;
+    var hw: AddrInfoW = std.mem.zeroes(AddrInfoW);
+    hw.ai_family = AF_INET;
+    hw.ai_socktype = SOCK_STREAM;
+    hw.ai_flags = AI_NUMERICHOST;
+    const node_w = std.unicode.utf8ToUtf16LeStringLiteral("127.0.0.1");
+    if (GetAddrInfoW(node_w, null, &hw, &resw) != 0) { rc = E_DNSREV; return; }
+    const aw = resw orelse { rc = E_DNSREV; return; };
+    if (aw.ai_family != AF_INET or aw.ai_addr == null) { FreeAddrInfoW(aw); rc = E_DNSREV; return; }
+    const wb = @as([*]const u8, @ptrCast(aw.ai_addr.?));
+    if (wb[4] != 0x7F or wb[5] != 0x00 or wb[6] != 0x00 or wb[7] != 0x01) {
+        FreeAddrInfoW(aw);
+        rc = E_DNSREV;
+        return;
+    }
+    FreeAddrInfoW(aw);
+
+    // 2) gethostbyaddr：离线 wine 下反向解析可能失败；非 NULL 时校验 fiber 私有副本结构
+    const ip4 = [4]u8{ 0x7F, 0x00, 0x00, 0x01 };
+    if (gethostbyaddr(&ip4, 4, AF_INET)) |h| {
+        if (h.h_addrtype != AF_INET) { rc = E_DNSREV; return; }
+        if (h.h_length != 4) { rc = E_DNSREV; return; }
+        const hl = h.h_addr_list orelse { rc = E_DNSREV; return; };
+        const a0 = hl[0] orelse { rc = E_DNSREV; return; };
+        if (a0[0] != 0x7F or a0[1] != 0x00 or a0[2] != 0x00 or a0[3] != 0x01) { rc = E_DNSREV; return; }
+        if (h.h_name == null) { rc = E_DNSREV; return; }
+    }
+}
+
+fn caseDnsRev() void {
+    const ready = crn_win_hook_ready();
+    const errs = crn_win_hook_errs();
+    // wine 的 ws2_32 只导出 GetAddrInfoExW（无 A 版），因此最低 39 个；
+    // 真 Windows 会多装 GetAddrInfoExA，达到 40。
+    if (ready < 39) die("DNS rev hook 未装齐 (hooks={d})", .{ready});
+    if (errs != 0) die("hook 安装失败 errs={d}", .{errs});
+    _ = postWorker(workerDnsRev, 0);
+    if (!spinUntil(&g_stage, STAGE_DONE, 60000)) die("dnsrev worker 未结束", .{});
+    const st = g_status.load(.acquire);
+    if (st != 0) die("dnsrev 校验失败 code={d}", .{st});
+    const hits = crn_win_hook_hits();
+    if (hits <= 0) die("detour 命中次数为 0", .{});
+    std.debug.print("WINPROBE dnsrev: PASS (hooks={d}, hits={d})\n", .{ ready, hits });
+}
+
 fn caseOverflow() noreturn {
     std.debug.print("WINPROBE overflow: 期望进程退出码 70\n", .{});
     _ = postWorker(workerOverflow, OVF_STK);
@@ -1116,6 +1188,8 @@ pub fn main() void {
         caseCrtFd();
     } else if (std.mem.eql(u8, name, "dns")) {
         caseDns();
+    } else if (std.mem.eql(u8, name, "dnsrev")) {
+        caseDnsRev();
     } else if (std.mem.eql(u8, name, "overflow")) {
         caseOverflow();
     } else if (std.mem.eql(u8, name, "all")) {
@@ -1125,7 +1199,7 @@ pub fn main() void {
         std.debug.print("WINPROBE: grow/shrink/gc PASS；开始 overflow\n", .{});
         caseOverflow();
     } else {
-        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|sleep|evselect|crtfd|dns|overflow|all）", .{name});
+        die("未知 WINPROBE_CASE='{s}'（用 grow|shrink|gc|echo|multifd|wsa|sleep|evselect|crtfd|dns|dnsrev|overflow|all）", .{name});
     }
 
     std.debug.print("WINPROBE: PASS ({s})\n", .{name});

@@ -72,6 +72,12 @@ typedef int    (WSAAPI *crn_pfn_wsaasyncselect)(SOCKET, HWND, u_int, long);
 typedef struct hostent *(WSAAPI *crn_pfn_gethostbyname)(const char *);
 typedef int    (WSAAPI *crn_pfn_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **);
 typedef void   (WSAAPI *crn_pfn_freeaddrinfo)(struct addrinfo *);
+typedef struct hostent *(WSAAPI *crn_pfn_gethostbyaddr)(const char *, int, int);
+typedef int    (WSAAPI *crn_pfn_getaddrinfow)(PCWSTR, PCWSTR, const ADDRINFOW *, PADDRINFOW *);
+typedef int    (WSAAPI *crn_pfn_getaddrinfoexa)(PCSTR, PCSTR, DWORD, LPGUID, const ADDRINFOEXA *, PADDRINFOEXA *, PTIMEVAL, LPOVERLAPPED, LPLOOKUPSERVICE_COMPLETION_ROUTINE, LPHANDLE);
+typedef int    (WSAAPI *crn_pfn_getaddrinfoexw)(PCWSTR, PCWSTR, DWORD, LPGUID, const ADDRINFOEXW *, PADDRINFOEXW *, PTIMEVAL, LPOVERLAPPED, LPLOOKUPSERVICE_COMPLETION_ROUTINE, LPHANDLE);
+typedef HANDLE (WSAAPI *crn_pfn_wsaasyncgethostbyname)(HWND, u_int, const char *, char *, int);
+typedef HANDLE (WSAAPI *crn_pfn_wsaasyncgethostbyaddr)(HWND, u_int, const char *, int, int, char *, int);
 
 static crn_pfn_socket      p_socket      = NULL;
 static crn_pfn_connect     p_connect     = NULL;
@@ -101,6 +107,12 @@ static crn_pfn_wsaasyncselect   p_wsaasyncselect   = NULL;
 static crn_pfn_gethostbyname    p_gethostbyname    = NULL;
 static crn_pfn_getaddrinfo      p_getaddrinfo      = NULL;
 static crn_pfn_freeaddrinfo     p_freeaddrinfo     = NULL;
+static crn_pfn_gethostbyaddr    p_gethostbyaddr    = NULL;
+static crn_pfn_getaddrinfow     p_GetAddrInfoW     = NULL;
+static crn_pfn_getaddrinfoexa   p_GetAddrInfoExA   = NULL;
+static crn_pfn_getaddrinfoexw   p_GetAddrInfoExW   = NULL;
+static crn_pfn_wsaasyncgethostbyname p_WSAAsyncGetHostByName = NULL;
+static crn_pfn_wsaasyncgethostbyaddr p_WSAAsyncGetHostByAddr = NULL;
 static crn_pfn_read        p__read       = NULL;
 static crn_pfn_write       p__write      = NULL;
 static crn_pfn_close       p__close      = NULL;
@@ -785,6 +797,114 @@ static struct hostent *WSAAPI det_gethostbyname(const char *name) {
     return &box->he;
 }
 
+/* gethostbyaddr 与 gethostbyname 共用同一份线程 TLS hostent（MSDN），
+ * 同样落成每 fiber 私有缓冲。反向结果通常 1 条地址，但 AF_INET6 是 16
+ * 字节，故地址按原始字节存（AF_INET=4 / AF_INET6=16），别名也一并拷贝。 */
+typedef struct {
+    struct hostent  he;
+    char           *aliases[9];    /* 最多 8 个别名 + NULL */
+    char           *addr_list[9];  /* 最多 8 个地址 + NULL */
+    unsigned char   addrs[8][16];  /* 原始地址字节，兼容 AF_INET/AF_INET6 */
+    char            name[256];
+    char            aliasbuf[1024];
+} crn_haddrbox;
+
+static __thread int g_haddr_key;
+
+static struct hostent *WSAAPI det_gethostbyaddr(const char *addr, int len, int type) {
+    InterlockedIncrement(&g_hook_hits);
+    struct hostent *h = p_gethostbyaddr(addr, len, type);
+    if (!crn_in_procer() || h == NULL) return h;
+
+    crn_haddrbox *box = crn_fiber_getspec(&g_haddr_key);
+    if (box == NULL) {
+        box = crn_gc_malloc(sizeof(*box));
+        if (box == NULL) return h;  /* OOM 退化为线程 TLS（best-effort） */
+        crn_fiber_setspec(&g_haddr_key, box);
+    }
+    memset(box, 0, sizeof(*box));
+
+    const char *nm = (h->h_name != NULL) ? h->h_name : "";
+    strncpy(box->name, nm, sizeof(box->name) - 1);
+
+    size_t off = 0;
+    int na = 0;
+    if (h->h_aliases != NULL) {
+        for (char **pa = h->h_aliases; *pa != NULL && na < 8; pa++) {
+            size_t alen = strlen(*pa) + 1;
+            if (off + alen > sizeof(box->aliasbuf)) break;
+            memcpy(box->aliasbuf + off, *pa, alen);
+            box->aliases[na++] = box->aliasbuf + off;
+            off += alen;
+        }
+    }
+    box->aliases[na] = NULL;
+
+    int n = 0;
+    if (h->h_addr_list != NULL && h->h_length > 0) {
+        size_t alen = (size_t)h->h_length;
+        if (alen > sizeof(box->addrs[0])) alen = sizeof(box->addrs[0]);
+        for (char **pa = h->h_addr_list; *pa != NULL && n < 8; pa++) {
+            memcpy(box->addrs[n], *pa, alen);
+            box->addr_list[n] = (char *)box->addrs[n];
+            n++;
+        }
+    }
+    box->addr_list[n] = NULL;
+
+    box->he.h_name      = box->name;
+    box->he.h_aliases   = box->aliases;
+    box->he.h_addrtype  = h->h_addrtype;
+    box->he.h_length    = h->h_length;
+    box->he.h_addr_list = box->addr_list;
+    return &box->he;
+}
+
+/* 下面几个都是“整调用透传”：它们的异步完成、句柄、释放契约都在系统侧
+ * 闭环（GetAddrInfoW→FreeAddrInfoW、GetAddrInfoEx→overlapped/handle→
+ * FreeAddrInfoEx、WSAAsyncGetHost*→window 消息 + WSACancelAsyncRequest），
+ * 改写会破坏语义。这里只计数、原样调用真实函数。 */
+static int WSAAPI det_GetAddrInfoW(PCWSTR node, PCWSTR service,
+                                   const ADDRINFOW *hints, PADDRINFOW *res) {
+    InterlockedIncrement(&g_hook_hits);
+    return p_GetAddrInfoW(node, service, hints, res);
+}
+
+static int WSAAPI det_GetAddrInfoExA(PCSTR node, PCSTR service, DWORD namespace_,
+                                     LPGUID nsp, const ADDRINFOEXA *hints,
+                                     PADDRINFOEXA *res, PTIMEVAL timeout,
+                                     LPOVERLAPPED ov,
+                                     LPLOOKUPSERVICE_COMPLETION_ROUTINE cr,
+                                     LPHANDLE handle) {
+    InterlockedIncrement(&g_hook_hits);
+    return p_GetAddrInfoExA(node, service, namespace_, nsp, hints, res,
+                            timeout, ov, cr, handle);
+}
+
+static int WSAAPI det_GetAddrInfoExW(PCWSTR node, PCWSTR service, DWORD namespace_,
+                                     LPGUID nsp, const ADDRINFOEXW *hints,
+                                     PADDRINFOEXW *res, PTIMEVAL timeout,
+                                     LPOVERLAPPED ov,
+                                     LPLOOKUPSERVICE_COMPLETION_ROUTINE cr,
+                                     LPHANDLE handle) {
+    InterlockedIncrement(&g_hook_hits);
+    return p_GetAddrInfoExW(node, service, namespace_, nsp, hints, res,
+                            timeout, ov, cr, handle);
+}
+
+static HANDLE WSAAPI det_WSAAsyncGetHostByName(HWND hWnd, u_int wMsg,
+                                               const char *name, char *buf, int buflen) {
+    InterlockedIncrement(&g_hook_hits);
+    return p_WSAAsyncGetHostByName(hWnd, wMsg, name, buf, buflen);
+}
+
+static HANDLE WSAAPI det_WSAAsyncGetHostByAddr(HWND hWnd, u_int wMsg,
+                                               const char *addr, int len, int type,
+                                               char *buf, int buflen) {
+    InterlockedIncrement(&g_hook_hits);
+    return p_WSAAsyncGetHostByAddr(hWnd, wMsg, addr, len, type, buf, buflen);
+}
+
 /* ------------------------------------------------------------- UCRT detours */
 
 /* ------------------------------------------------------------------
@@ -960,6 +1080,15 @@ void crn_win_hook_install(void) {
     crn_try_hook(L"ws2_32.dll", "getaddrinfo",  (void *)det_getaddrinfo,  (void **)&p_getaddrinfo);
     crn_try_hook(L"ws2_32.dll", "freeaddrinfo", (void *)det_freeaddrinfo, (void **)&p_freeaddrinfo);
     crn_try_hook(L"ws2_32.dll", "gethostbyname", (void *)det_gethostbyname, (void **)&p_gethostbyname);
+    crn_try_hook(L"ws2_32.dll", "gethostbyaddr", (void *)det_gethostbyaddr, (void **)&p_gethostbyaddr);
+    crn_try_hook(L"ws2_32.dll", "GetAddrInfoW",  (void *)det_GetAddrInfoW,  (void **)&p_GetAddrInfoW);
+    /* GetAddrInfoExA 并非所有 ws2_32 实现都按名导出（wine 只导出 W 版）。
+     * 缺失时调用方本身也无法按名调用它，故“找不到”不算安装失败；真 Windows 有导出。 */
+    if (GetProcAddress(GetModuleHandleW(L"ws2_32.dll"), "GetAddrInfoExA") != NULL)
+        crn_try_hook(L"ws2_32.dll", "GetAddrInfoExA",(void *)det_GetAddrInfoExA,(void **)&p_GetAddrInfoExA);
+    crn_try_hook(L"ws2_32.dll", "GetAddrInfoExW",(void *)det_GetAddrInfoExW,(void **)&p_GetAddrInfoExW);
+    crn_try_hook(L"ws2_32.dll", "WSAAsyncGetHostByName", (void *)det_WSAAsyncGetHostByName, (void **)&p_WSAAsyncGetHostByName);
+    crn_try_hook(L"ws2_32.dll", "WSAAsyncGetHostByAddr", (void *)det_WSAAsyncGetHostByAddr, (void **)&p_WSAAsyncGetHostByAddr);
     /* WSARecvMsg 不是 ws2_32 的导出：需 WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER,
      * WSAID_WSARECVMSG) 取函数指针，无法用 MH_CreateHookApi 安装，跳过。 */
 
