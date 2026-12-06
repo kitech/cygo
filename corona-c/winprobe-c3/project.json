@@ -1,0 +1,30 @@
+{
+  "langrev": "1",
+  "sources": ["winprobe.c3"],
+  "c-sources": [
+    "../coro.c", "../corowp.c", "../futex.c", "../corona_util.c",
+    "../rxilog.c", "../atomic.c", "../datstu.c", "../szqueue.c",
+    "../chan.c", "../hchan.c", "../hselect.c", "../coronagc.c",
+    "../corona.c", "../iohook_win.c", "../netpoller_event.c",
+    "../../3rdparty/libco/libco.c",
+    "../../3rdparty/cltc/collect_cds.c",
+    "../../src/creflect.c"
+  ],
+  "c-include-dirs": [
+    "..", "../../src", "../../include",
+    "../../3rdparty/cltc", "../../3rdparty/cltc/src",
+    "../../3rdparty/cltc/src/include",
+    "../../3rdparty", "../../3rdparty/libco",
+    "/opt/vcpkg/installed/x64-mingw-dynamic-release/include"
+  ],
+  "cflags": "-std=c11 -D_GNU_SOURCE -D_WIN32_WINNT=0x0A00 -DNRDEBUG -DCORO_STACKALLOC -DHAVE_SETJMP_H -DGC_THREADS -DLOG_USE_COLOR -DCORO_LIBCO89 -DLIBCO_MP -Dthread_local=__thread -O0 -fno-omit-frame-pointer",
+  "cc": "/opt/mingw/bin/x86_64-w64-mingw32-gcc",
+  "target": "mingw-x64",
+  "opt": "O0",
+  "targets": {
+    "winprobe_c3": {
+      "type": "object-files",
+      "name": "winprobe-c3"
+    }
+  }
+}
