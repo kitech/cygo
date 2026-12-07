@@ -8,6 +8,10 @@
 #include <stdint.h>
 #include <gc.h>
 #if __APPLE__
+// #include <gc_mark.h>
+typedef void (GC_CALLBACK * GC_push_other_roots_proc)(void);
+extern void GC_set_push_other_roots(void*);
+extern void* GC_get_push_other_roots(void);
 #else
 #include <gc/gc_mark.h>
 #endif
@@ -26,8 +30,6 @@ typedef struct gcstates {
 extern gcstates crn_gc_states;
 
 extern void GC_push_all_eager(void*, void*);
-//extern void GC_set_push_other_roots(void*);
-//extern void* GC_get_push_other_roots(void);
 
 const char* crn_gc_event_name(GC_EventType evty);
 void crn_gc_set_nprocs(int n);
