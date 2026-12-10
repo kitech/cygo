@@ -72,12 +72,13 @@ int crn_sleepms_nohook(int val) {
     ts.tv_sec  = (time_t)(us / 1000000);
     ts.tv_nsec = (long)(us % 1000000) * 1000L;
     
-    extern int (*nanosleep_f)(const struct timespec *, struct timespec *);
-    if (nanosleep_f==NULL) {
-		nanosleep_f = dlsym(RTLD_NEXT, "nanosleep");
+    typedef int (*nanosleep_t)(const struct timespec *, struct timespec *);
+    static nanosleep_t mynanosleep = 0;
+    if (mynanosleep == NULL) {
+		mynanosleep = dlsym(RTLD_NEXT, "nanosleep");
 	}
-	assert(nanosleep_f != NULL);
-	int rc = nanosleep_f(&ts, NULL);
+	assert(mynanosleep != NULL);
+	int rc = mynanosleep(&ts, NULL);
     
     // int (*usleep_f)(long) = dlsym(RTLD_NEXT, "usleep");
     // assert(usleep_f != NULL);
