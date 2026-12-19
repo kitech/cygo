@@ -92,7 +92,7 @@ extern Allocator cxaltgc;
 //#include <collectc/hashtable.h>
 //#include <collectc/array.h>
 // #include <collect_cds.h>
-typedef struct array_s Array;
+typedef struct array_s cxarray;
 typedef struct hashtable_s HashTable;
 
 // cxstring begin
@@ -125,13 +125,13 @@ extern cxstring* cxstring_replace(cxstring* s0, cxstring* old, cxstring* new, in
 // extern cxarray2* cxstring_splitch(cxstring* s0, int s1);
 // cxstring end
 
-typedef struct error error;
-struct error {
+typedef struct cxerror cxerror;
+struct cxerror {
     void* thisptr; // error's this object
-    cxstring*(*Error)(error*);
+    cxstring*(*cxError)(cxerror*);
 };
-error* error_new_zero();
-cxstring* error_Error(error* err);
+cxerror* error_new_zero();
+cxstring* cxerror_Error(cxerror* err);
 
 // cxhashtable begin
 HashTable* cxhashtable_new_cstr();
@@ -144,11 +144,11 @@ int HashTable_cap(HashTable* ht);
 // cxhashtable end
 
 // cxarray begin
-Array* cxarray_new();
-Array* cxarray_new2(int cap);
-Array* cxarray_slice(Array* a0, int start, int end);
-void* cxarray_get_at(Array* a0, int idx);
-Array* cxarray_append(Array* a0, void* v);
+cxarray* cxarray_new();
+cxarray* cxarray_new2(int cap);
+cxarray* cxarray_slice(cxarray* a0, int start, int end);
+void* cxarray_get_at(cxarray* a0, int idx);
+cxarray* cxarray_append(cxarray* a0, void* v);
 
 cxarray2* cxarray2_new(int len, int elemsz);
 cxarray2* cxarray2_slice(cxarray2* a0, int start, int end);

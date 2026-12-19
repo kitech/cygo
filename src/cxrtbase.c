@@ -110,10 +110,10 @@ void* cxrt_chan_recv(void*ch) {
 }
 
 /////
-error* error_new_zero() {
-    return (error*)cxmalloc(sizeof(error));
+cxerror* error_new_zero() {
+    return (cxerror*)cxmalloc(sizeof(cxerror));
 }
-cxstring* error_Error(error* err) {
+cxstring* error_Error(cxerror* err) {
     return cxstring_new_cstr(err->thisptr);
 }
 

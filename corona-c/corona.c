@@ -1094,6 +1094,9 @@ crn_machine_get(int id) {
 }
 machine* __attribute__((no_instrument_function))
     crn_machine_get_nolk(int id) {
+    if (gnr__ == nilptr || gnr__->mchs == nilptr) {
+        return nilptr;
+    }
     if (id <= 0) {
         linfo("Invalid mcid %d\n", id);
         return nilptr;

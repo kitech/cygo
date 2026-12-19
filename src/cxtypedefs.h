@@ -218,13 +218,13 @@ enum ctypeid {
 
 // extend +++
 
-typedef struct mintype {
+typedef struct cxmintype {
     int ctypeid;
     int size;
     char* fmtstr;
     int fmtstrid; // which one is better
     char* (*tostr)(void* valp); // convert to string func
-} mintype;
+} cxmintype;
 
 #include "../3rdparty/va_args_iterators/pp_iter.h"
 #include "../3rdparty/simpinc/VA_OPT.h"
