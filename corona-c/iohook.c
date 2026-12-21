@@ -714,6 +714,19 @@ int __poll(struct pollfd fds[], nfds_t nfds, int timeout)
         ynfds += 1;
         // linfo("timeout set %d nfds=%d nevts=%d ynfds=%d\n", timeout, nfds, nevts, ynfds);
     }
+    int overflow = (ynfds > 18);
+    struct timespec ovdeadline = {0};
+    int ovhasdl = 0;
+    if (overflow && timeout > 0) {
+        clock_gettime(CLOCK_MONOTONIC, &ovdeadline);
+        ovdeadline.tv_sec += timeout / 1000;
+        ovdeadline.tv_nsec += (long)(timeout % 1000) * 1000000L;
+        if (ovdeadline.tv_nsec >= 1000000000L) {
+            ovdeadline.tv_sec += 1;
+            ovdeadline.tv_nsec -= 1000000000L;
+        }
+        ovhasdl = 1;
+    }
 
     for (int i = 0; ; i++) {
         for (int i = 0; i < nfds; i ++) {
@@ -741,7 +754,17 @@ int __poll(struct pollfd fds[], nfds_t nfds, int timeout)
             return rv;
         }
         if (timeout >= 0 && i > 0) {
-            return 0;
+            if (!overflow) {
+                return 0;
+            }
+            if (ovhasdl) {
+                struct timespec nowts = {0};
+                clock_gettime(CLOCK_MONOTONIC, &nowts);
+                if (nowts.tv_sec > ovdeadline.tv_sec ||
+                    (nowts.tv_sec == ovdeadline.tv_sec && nowts.tv_nsec >= ovdeadline.tv_nsec)) {
+                    return 0;
+                }
+            }
         }
         if (rv < 0) {
             if (eno != EINPROGRESS && eno != EAGAIN) {
@@ -752,7 +775,11 @@ int __poll(struct pollfd fds[], nfds_t nfds, int timeout)
 
         // linfo("poll yeild %d timeo %d rv %d\n", i, timeout, rv);
         int fixyn = i == 0 ? ynfds : (ynfds-1);
-        crn_procer_yield_multi(YIELD_TYPE_UUPOLL, fixyn, tfds, tytypes);
+        if (overflow) {
+            crn_procer_yield(1, YIELD_TYPE_MSLEEP);
+        } else {
+            crn_procer_yield_multi(YIELD_TYPE_UUPOLL, fixyn, tfds, tytypes);
+        }
         // 多fd唤醒：本轮其余fd的事件仍挂着。返回后先全部取消再重探，
         // 否则每自旋一轮就叠加一批重复注册，残留最终打在已销毁fiber上
         netpoller_cancelfiber(crn_fiber_getcur());
@@ -930,7 +957,7 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds,
 
     while (1) {
         int rdcnt = 0; int wrcnt = 0; int etcnt = 0;
-        int n = 0; int64_t fds[nfds+1]; int ytypes[nfds+1];
+        int n = 0; int64_t fds[nfds*2+1]; int ytypes[nfds*2+1];
 
         for (int i = 0; i < nfds; i++) {
             if (readfds != 0 && FD_ISSET(i, readfds)) {
@@ -964,6 +991,12 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds,
 	    ytypes[n] = YIELD_TYPE_NANOSLEEP;
 	    n++;
 	}
+        int overflow = (n > 18);
+        if (overflow) {
+            fds[0] = 1;
+            ytypes[0] = YIELD_TYPE_MSLEEP;
+            n = 1;
+        }
         linfo("rdcnt/wrcnt/etcnt %d/%d/%d n %d\n", rdcnt, wrcnt, etcnt, n);
 	// n == 0, no timeout set, some fd(s) nonblocing
         if (n > 0) {
@@ -975,6 +1008,9 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds,
         struct timespec ztv = {0};
         int rc = pselect_f(nfds, readfds, writefds, exceptfds, &ztv, sigmask);
 	linfo("wtrc %d %d %s\n", rc, errno, strerror(errno));
+        if (rc == 0 && overflow) {
+            continue;
+        }
         return rc;
     }
 

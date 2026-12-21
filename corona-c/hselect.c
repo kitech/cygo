@@ -86,10 +86,23 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
     crn_scase* cas = nilptr;
     bool recvok = false;
     int retline = 0;
+    int seldone = 0;
+    for (int i = 0; i < ncases; i++) {
+        if (cas0[i] != nilptr && cas0[i]->hcdt != nilptr) {
+            cas0[i]->hcdt->sel_success = &seldone;
+        }
+    }
 
     // TODO order and dedup
 
  loop:
+    seldone = 0;
+    for (int i = 0; i < ncases; i++) {
+        if (cas0[i] != nilptr && cas0[i]->hcdt != nilptr) {
+            atomic_setint(&cas0[i]->hcdt->success, 0);
+            cas0[i]->hcdt->frombuf = 0;
+        }
+    }
     // pass 1 - look for something already waiting
     for (int i = 0; i < ncases; i ++) {
         casi = order0[i];
@@ -100,23 +113,51 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
         case caseNil:
             assert(1==2); break;
         case caseRecv:
-            hcdt = szqueue_remove(hc->sendq);
-            if (hcdt == nilptr) break; // empty queue: no sender waiting
-            gr = hcdt->gr;
-            if (gr != nilptr) { assert(gr->id == hcdt->grid); }
-            if (gr != nilptr) goto recv;
             if (crn_hchan_len(hc)>0) goto bufrecv;
+            for (;;) {
+                hcdt = (crn_hcdata*)szqueue_remove(hc->sendq);
+                if (hcdt == nilptr) break; // empty queue: no sender waiting
+                gr = hcdt->gr;
+                if (gr == nilptr) continue;
+                assert(gr->id == hcdt->grid);
+                if (!crn_hcdata_tryclaim(hcdt)) continue;
+                // hcdt 来自 pass1，仍持全部 hc 锁；解锁前快照 grid/mcid，
+                // 否则 woken fiber 的 scase_free 释放 hcdt 后再读是 UAF。
+                int hgrid = hcdt->grid;
+                int hmcid = hcdt->mcid;
+                void* sval = hcdt->sdelem;
+                crn_hcdata_woke_set(hcdt, mygr, hc, caseSend, sval);
+                cas->hcelem = sval;
+                crn_selunlock(cas0, order0, ncases);
+                crn_procer_resume_one(gr, 0, hgrid, hmcid);
+                linfo("syncrecv: cas0=%p hc=%p val=%p\n", cas0, hc, cas->hcelem);
+                recvok = true;
+                retline = __LINE__;
+                goto retc;
+            }
             if (crn_hchan_is_closed(hc)) goto rclose;
             break;
 
         case caseSend:
             if (crn_hchan_is_closed(hc)) goto sclose;
-            hcdt = szqueue_remove(hc->recvq);
-            if (hcdt == nilptr) break; // empty queue: no receiver waiting
-            gr = hcdt->gr;
-            if (gr != nilptr) { assert(gr->id == hcdt->grid); }
-            if (gr != nilptr) goto send;
-            if (crn_hchan_len(hc) < crn_hchan_cap(hc)) goto bufsend;
+            if (crn_hchan_cap(hc) > 0 && crn_hchan_len(hc) < crn_hchan_cap(hc)) goto bufsend;
+            for (;;) {
+                hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
+                if (hcdt == nilptr) break; // empty queue: no receiver waiting
+                gr = hcdt->gr;
+                if (gr == nilptr) continue;
+                assert(gr->id == hcdt->grid);
+                if (!crn_hcdata_tryclaim(hcdt)) continue;
+                // 持锁快照：解锁后 hcdt 可能被 select 属主释放
+                int hgrid = hcdt->grid;
+                int hmcid = hcdt->mcid;
+                crn_hcdata_woke_set(hcdt, mygr, hc, caseRecv, cas->hcelem);
+                crn_selunlock(cas0, order0, ncases);
+                crn_procer_resume_one(gr, 0, hgrid, hmcid);
+                linfo("syncsend: cas0=%p hc=%p val=%p\n", cas0, hc, cas->hcelem);
+                retline = __LINE__;
+                goto retc;
+            }
             break;
         case caseDefault:
             dfti = casi;
@@ -201,18 +242,22 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
         if (sk->kind == caseNil || sk->kind == caseDefault) continue;
 
         // cas was set to nilptr before this loop; use this case's own hcdt
-        wkgr = sk->hcdt->wokeby;
-        wkhc = sk->hcdt->wokehc;
-        casewk = sk->hcdt->wokecase;
+        int wonsk = atomic_getint(&sk->hcdt->success);
+        if (wonsk) {
+            wkgr = sk->hcdt->wokeby;
+            wkhc = sk->hcdt->wokehc;
+            casewk = sk->hcdt->wokecase;
+        }
 
         // try match which case woke
         // caseClose wakes parked senders AND receivers: match it so the
         // woken fiber still runs the dequeue pass for its other cases,
         // instead of goto loop and leaving its hcdt stranded in queues
-        if ((casewk == sk->kind || casewk == caseClose) && sk->hc == wkhc) {
+        if (wonsk && (casewk == sk->kind || casewk == caseClose) && sk->hc == wkhc) {
             casi = i;
             cas = sk;
             linfo("case woke i=%d direction=%d by=%p val=%p\n", i, casewk, wkgr, sk->hcelem);
+            break;
         }
         else{
             /*
@@ -246,6 +291,10 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
         goto sclose;
     }
 
+    if (cas->kind == caseRecv && cas->hcdt->frombuf) {
+        chan_recv(hc->c, &cas->hcelem);
+    }
+
     if (cas->kind == caseRecv) {
         recvok = true;
     }
@@ -257,27 +306,58 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
  bufrecv:
     recvok = true;
     chan_recv(hc->c, &cas->hcelem);
-    crn_selunlock(cas0, order0, ncases);
+    {
+        fiber* wgr = nilptr;
+        int wgrid = 0;
+        int wmcid = 0;
+        for (;;) {
+            crn_hcdata* shcdt = (crn_hcdata*)szqueue_remove(hc->sendq);
+            if (shcdt == nilptr) break;
+            fiber* sgr = shcdt->gr;
+            if (sgr == nilptr) continue;
+            assert(sgr->id == shcdt->grid);
+            if (!crn_hcdata_tryclaim(shcdt)) continue;
+            void* sval = shcdt->sdelem;
+            chan_send(hc->c, sval);
+            wgr = sgr;
+            wgrid = shcdt->grid;
+            wmcid = shcdt->mcid;
+            crn_hcdata_woke_set(shcdt, mygr, hc, caseSend, sval);
+            break;
+        }
+        crn_selunlock(cas0, order0, ncases);
+        if (wgr != nilptr) {
+            crn_procer_resume_one(wgr, 0, wgrid, wmcid);
+        }
+    }
     retline = __LINE__;
     goto retc;
 
  bufsend:
     chan_send(hc->c, cas->hcelem);
-    crn_selunlock(cas0, order0, ncases);
-    retline = __LINE__;
-    goto retc;
-
- recv:
     {
-        // hcdt 来自 pass1，仍持全部 hc 锁；解锁前快照 grid/mcid，
-        // 否则 woken fiber 的 scase_free 释放 hcdt 后再读是 UAF。
-        int hgrid = hcdt->grid;
-        int hmcid = hcdt->mcid;
+        fiber* wgr = nilptr;
+        int wgrid = 0;
+        int wmcid = 0;
+        for (;;) {
+            crn_hcdata* rhcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
+            if (rhcdt == nilptr) break;
+            fiber* rgr = rhcdt->gr;
+            if (rgr == nilptr) continue;
+            assert(rgr->id == rhcdt->grid);
+            if (!crn_hcdata_tryclaim(rhcdt)) continue;
+            rhcdt->frombuf = 1;
+            wgr = rgr;
+            wgrid = rhcdt->grid;
+            wmcid = rhcdt->mcid;
+            crn_hcdata_woke_set(rhcdt, mygr, hc, caseRecv, cas->hcelem);
+            break;
+        }
         crn_selunlock(cas0, order0, ncases);
-        crn_procer_resume_one(gr, 0, hgrid, hmcid);
+        if (wgr != nilptr) {
+            crn_procer_resume_one(wgr, 0, wgrid, wmcid);
+        }
     }
-    linfo("syncrecv: cas0=%p hc=%p val=%p\n", cas0, hc, cas->hcelem);
-    recvok = true;
     retline = __LINE__;
     goto retc;
 
@@ -287,11 +367,6 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
     retline = __LINE__;
     goto retc;
 
- send:
-    crn_selunlock(cas0, order0, ncases);
-    linfo("syncsend: cas0=%p hc=%p val=%p\n", cas0, hc, cas->hcelem);
-    retline = __LINE__;
-    goto retc;
 
  retc:
     linfo("return casi=%d recvok=%d retline=%d\n", casi, recvok, retline);
@@ -321,7 +396,13 @@ bool crn_goselect(int* rcasi, crn_scase** cas0, int ncases) {
     for (int i = 0; i < ncases; i ++) {
         order0[i] = i;
     }
-    return crn_selectgo(rcasi, cas0, order0, ncases);
+    bool rv = crn_selectgo(rcasi, cas0, order0, ncases);
+    for (int i = 0; i < ncases; i++) {
+        if (cas0[i] != nilptr && cas0[i]->hcdt != nilptr) {
+            cas0[i]->hcdt->sel_success = nilptr;
+        }
+    }
+    return rv;
 }
 
 // go 1.12.5

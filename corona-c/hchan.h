@@ -27,6 +27,9 @@ typedef struct crn_hcdata  {
     int wokecase; // caseSend/caseRecv
     fiber* wokeby; //
     void* wokehc; // hchan*
+    int success; // 0=可被唤醒，1=已被 waker 认领
+    int* sel_success; // select 多 case 共享认领标志，非 select 为 NULL
+    int frombuf; // 1=数据已放进 buffer，唤醒的 select recv 需从 buffer 取出
 } crn_hcdata;
 
 int crn_hchan_is_closed(crn_hchan* hc);
@@ -35,6 +38,8 @@ int crn_hchan_len(crn_hchan* hc);
 
 crn_hcdata* crn_hcdata_new(fiber* gr);
 void crn_hcdata_free(crn_hcdata* d);
+int crn_hcdata_tryclaim(crn_hcdata* d);
+void crn_hcdata_woke_set(crn_hcdata* d, fiber* wkgr, crn_hchan* hc, int wkcase, void* elem);
 
 typedef struct crn_scase crn_scase;
 crn_scase* crn_scase_new(crn_hchan* hc, uint16_t kind, void* elem);

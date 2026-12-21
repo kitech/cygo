@@ -10,6 +10,9 @@ crn_hcdata* crn_hcdata_new(fiber* gr) {
     d->gr = gr;
     d->grid = gr->id;
     d->mcid = gr->mcid;
+    d->success = 0;
+    d->sel_success = nilptr;
+    d->frombuf = 0;
     return d;
 }
 void crn_hcdata_free(crn_hcdata* d) {
@@ -18,6 +21,14 @@ void crn_hcdata_free(crn_hcdata* d) {
     // 仍会读 grid/mcid。恢复显式回收；回归若复现 UAF，修 resume/归属，
     // 不再用“交给 GC”掩盖。
     crn_gc_free(d);
+}
+int crn_hcdata_tryclaim(crn_hcdata* d) {
+    if (d->sel_success != nilptr) {
+        if (!atomic_casint(d->sel_success, 0, 1)) { return 0; }
+        atomic_setint(&d->success, 1);
+        return 1;
+    }
+    return atomic_casint(&d->success, 0, 1);
 }
 void crn_hcdata_woke_set(crn_hcdata*d, fiber* wkgr, crn_hchan* hc, int wkcase, void* elem) {
     d->wokeby = wkgr;
@@ -77,6 +88,7 @@ int crn_hchan_close(crn_hchan* hc) {
         crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
         if (hcdt == nilptr) break;
         if (hcdt->gr == nilptr) break;
+        if (!crn_hcdata_tryclaim(hcdt)) { continue; }
         wakers[nwake].gr = hcdt->gr;
         wakers[nwake].grid = hcdt->grid;
         wakers[nwake].mcid = hcdt->mcid;
@@ -89,6 +101,7 @@ int crn_hchan_close(crn_hchan* hc) {
         crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->sendq);
         if (hcdt == nilptr) break;
         if (hcdt->gr == nilptr) break;
+        if (!crn_hcdata_tryclaim(hcdt)) { continue; }
         wakers[nwake].gr = hcdt->gr;
         wakers[nwake].grid = hcdt->grid;
         wakers[nwake].mcid = hcdt->mcid;
@@ -141,7 +154,12 @@ int crn_hchan_send(crn_hchan* hc, void* data) {
         // if any fiber waiting, put data to it elem and then wakeup
         // else put self to sendq and then parking self
 
-        crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
+        crn_hcdata* hcdt = nilptr;
+        for (;;) {
+            hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
+            if (hcdt == nilptr) break;
+            if (crn_hcdata_tryclaim(hcdt)) break;
+        }
         if (hcdt != nilptr) {
             fiber* gr = hcdt->gr;
             // 持锁快照：解锁后 select 属主可能已 crn_hcdata_free(hcdt)，
@@ -182,7 +200,12 @@ int crn_hchan_send(crn_hchan* hc, void* data) {
 	    int sz1 = chan_size(hc->c);
 	    /* lwarn("sz0 %d sz1 %d\n", sz0, sz1); */
 	    assert ((sz0+1) == sz1);
-            crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
+            crn_hcdata* hcdt = nilptr;
+            for (;;) {
+                hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
+                if (hcdt == nilptr) break;
+                if (crn_hcdata_tryclaim(hcdt)) break;
+            }
 	    if (hcdt != nilptr) {
 		fiber* gr = hcdt->gr;
 		if (gr != nilptr) {
@@ -190,6 +213,7 @@ int crn_hchan_send(crn_hchan* hc, void* data) {
 		    // 持锁快照，解锁后 hcdt 可能被 select 属主释放
 		    int hgrid = hcdt->grid;
 		    int hmcid = hcdt->mcid;
+		    hcdt->frombuf = 1;
 		    crn_hcdata_woke_set(hcdt, mygr, hc, caseRecv, data);
 		    // unlock BEFORE resume: resume may run the woken fiber on
 		    // this same thread; it may immediately relock hc->lock
@@ -203,10 +227,14 @@ int crn_hchan_send(crn_hchan* hc, void* data) {
         }else{
             // if has recvq, put to peer hcelem, wakeup peer and return
             // put data to my hcelem, put self to sendq, then parking self
-            crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
-            if (hcdt == nilptr) {
-                // buffer full and nobody waiting: park self in sendq below
-                goto bufed_send_park;
+            crn_hcdata* hcdt = nilptr;
+            for (;;) {
+                hcdt = (crn_hcdata*)szqueue_remove(hc->recvq);
+                if (hcdt == nilptr) {
+                    // buffer full and nobody waiting: park self in sendq below
+                    goto bufed_send_park;
+                }
+                if (crn_hcdata_tryclaim(hcdt)) break;
             }
             fiber* gr = hcdt->gr;
             if (gr != nilptr) {
@@ -254,14 +282,21 @@ int crn_hchan_recv(crn_hchan* hc, void** pdata) {
 	    *pdata = nilptr;
 	    return 0;
 	}
-        crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->sendq);
+        crn_hcdata* hcdt = nilptr;
+        for (;;) {
+            hcdt = (crn_hcdata*)szqueue_remove(hc->sendq);
+            if (hcdt == nilptr) break;
+            if (crn_hcdata_tryclaim(hcdt)) break;
+        }
         if (hcdt != nilptr) {
             fiber* gr = hcdt->gr;
             // assert(gr->id == hcdt->grid);
-            *pdata = hcdt->sdelem;
+            void* sval = hcdt->sdelem;
+            *pdata = sval;
             // 持锁快照，解锁后 hcdt 可能被 select 属主释放
             int hgrid = hcdt->grid;
             int hmcid = hcdt->mcid;
+            crn_hcdata_woke_set(hcdt, mygr, hc, caseSend, sval);
             linfo("resume sender %d/%d by %d/%d\n", hgrid, hmcid, mygr->id, mygr->mcid);
             pmutex_unlock(&hc->lock);
             crn_procer_resume_one(gr, 0, hgrid, hmcid);
@@ -304,19 +339,45 @@ int crn_hchan_recv(crn_hchan* hc, void** pdata) {
 	    int sz1 = chan_size(hc->c);
 	    assert ((sz0-1) == sz1);
 	    /* lwarn("sz0 %d sz1 %d\n", sz0, sz1); */
+            fiber* wgr = nilptr;
+            int wgrid = 0;
+            int wmcid = 0;
+            for (;;) {
+                crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->sendq);
+                if (hcdt == nilptr) break;
+                if (hcdt->gr == nilptr) continue;
+                if (!crn_hcdata_tryclaim(hcdt)) continue;
+                void* sval = hcdt->sdelem;
+                chan_send(hc->c, sval);
+                wgr = hcdt->gr;
+                wgrid = hcdt->grid;
+                wmcid = hcdt->mcid;
+                crn_hcdata_woke_set(hcdt, mygr, hc, caseSend, sval);
+                break;
+            }
             pmutex_unlock(&hc->lock);
+            if (wgr != nilptr) {
+                crn_procer_resume_one(wgr, 0, wgrid, wmcid);
+            }
             return 1;
         }
 
-        crn_hcdata* hcdt = (crn_hcdata*)szqueue_remove(hc->sendq);
+        crn_hcdata* hcdt = nilptr;
+        for (;;) {
+            hcdt = (crn_hcdata*)szqueue_remove(hc->sendq);
+            if (hcdt == nilptr) break;
+            if (crn_hcdata_tryclaim(hcdt)) break;
+        }
 	if (hcdt != nilptr) {
 	    fiber* gr = hcdt->gr;
 	    if (gr != nilptr) {
 		// assert(gr->id == hcdt->grid);
-		*pdata = hcdt->sdelem;
+		void* sval = hcdt->sdelem;
+		*pdata = sval;
 		// 持锁快照，解锁后 hcdt 可能被 select 属主释放
 		int hgrid = hcdt->grid;
 		int hmcid = hcdt->mcid;
+		crn_hcdata_woke_set(hcdt, mygr, hc, caseSend, sval);
 		pmutex_unlock(&hc->lock);
 		crn_procer_resume_one(gr, 0, hgrid, hmcid);
 		return 1;

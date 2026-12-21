@@ -53,7 +53,7 @@ static void crn_fault_altstack_install(void);
 
 // 初始可用 8K；最大可用 2M；总 VA = MAX + 2 页
 #define CRN_INIT_STACK_SIZE (2048*1024)
-#define CRN_MAX_STACK_SIZE  (2*1024*1024)
+#define CRN_MAX_STACK_SIZE  (4*1024*1024)
 // 每次 grow 至少下移这么多：给 GC signal frame（~4KB）和
 // BDWGC GC_clear_stack（~16KB）留出余量。实际值按页向上取整。
 #define CRN_STACK_GROW_STEP (32*1024)
@@ -2003,6 +2003,8 @@ int crn_procer_yield_multi(int ytype, int nfds, const int64_t fds[], const int y
     gr->pkreason = ytype;
 
     assert(nfds < (sizeof(mc->yinfo.ytypes)/sizeof(int)));
+    int maxnfds = (int)(sizeof(mc->yinfo.ytypes)/sizeof(int)) - 1;
+    if (nfds > maxnfds) { nfds = maxnfds; }
     assert(mc->yinfo.seted == false);
     mc->yinfo.seted = true;
     mc->yinfo.ismulti = true;
