@@ -2132,9 +2132,9 @@ static gcfunc_hooks crngc_funcs;
 
 // 主线程（main2）装了 sigaltstack。GC 若停在 altstack 上，Linux 版 BDWGC
 // 只扫 altstack（上游 pthread_stop_world.c 的 FIXME），因此需显式补扫主
-// 线程普通栈。init 时记录栈顶与当时 SP：二者之间均已映射，读取不会越界。
+// 线程普通栈。init 时记录栈底与栈顶，整段扫描：保守多保留优于漏根。
 static void* g_main_stk_top = 0;
-static void* g_main_stk_sp = 0;
+static void* g_main_stk_lo = 0;
 // fix main thread alterstack and gc scan
 #if !defined(_WIN32)
 static pthread_t g_main_pthread;
@@ -2167,9 +2167,9 @@ void crn_gc_push_other_roots1(void) {
 #if !defined(_WIN32)
         if (g_main_pthread_valid
             && !pthread_equal(pthread_self(), g_main_pthread)
-            && g_main_stk_sp != 0 && g_main_stk_top != 0
-            && (char*)g_main_stk_top > (char*)g_main_stk_sp) {
-            GC_push_all_eager(g_main_stk_sp, g_main_stk_top);
+            && g_main_stk_lo != 0 && g_main_stk_top != 0
+            && (char*)g_main_stk_top > (char*)g_main_stk_lo) {
+            GC_push_all_eager(g_main_stk_lo, g_main_stk_top);
         }
 #endif
     }
@@ -2894,13 +2894,12 @@ void crn_init_intern() {
     // 避免中途被停在未注册的 altstack 上时把 [altstack_sp, 主栈顶) 当一条
     // 超长栈扫描（跨 libc/vvar 崩溃）。
     crn_gc_register_altstack_self();
-    // 记录主线程普通栈范围：init SP 到栈顶均已映射，供补扫使用。
+    // 记录主线程普通栈范围（栈底到栈顶），供 altstack 场景补扫使用。
     {
         void* lo = 0; size_t sz = 0;
         if (thread_getstack(pthread_self(), &lo, &sz) == 0) {
             g_main_stk_top = (char*)lo + sz;
-            int spmark = 0;
-            g_main_stk_sp = (void*)&spmark;
+            g_main_stk_lo = lo;
         }
     }
     // guard page 附近建不了 signal frame，GC suspend/restart 都改走备用栈
