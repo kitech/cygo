@@ -84,6 +84,7 @@ netpoller* netpoller_new() {
     np->loop = event_base_new();
     assert(np->loop != 0);
     np->dnsbase = evdns_base_new(np->loop, 1);
+    evdns_base_load_hosts(np->dnsbase, NULL);
 
     // hashtable_new(&np->watchers);
 

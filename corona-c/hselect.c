@@ -253,11 +253,11 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
         // caseClose wakes parked senders AND receivers: match it so the
         // woken fiber still runs the dequeue pass for its other cases,
         // instead of goto loop and leaving its hcdt stranded in queues
-        if (wonsk && (casewk == sk->kind || casewk == caseClose) && sk->hc == wkhc) {
+        if (cas == nilptr && wonsk &&
+            (casewk == sk->kind || casewk == caseClose) && sk->hc == wkhc) {
             casi = i;
             cas = sk;
             linfo("case woke i=%d direction=%d by=%p val=%p\n", i, casewk, wkgr, sk->hcelem);
-            break;
         }
         else{
             /*

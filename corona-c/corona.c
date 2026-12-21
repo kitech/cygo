@@ -1264,6 +1264,12 @@ static void crn_fault_detect_handler(int sig, siginfo_t* si, void* uctx) {
     fiber* gr = (gcurmcobj != nilptr) ? gcurmcobj->curgr : nilptr;
     void* addr = si ? si->si_addr : nilptr;
 
+#ifdef SIGBUS
+    struct sigaction* old = (sig == SIGBUS) ? &crn_old_bus_sa : &crn_old_segv_sa;
+#else
+    struct sigaction* old = &crn_old_segv_sa;
+#endif
+
     if (gr != nilptr && addr != nilptr &&
         addr >= (void*)gr->stkptr &&
         addr < (void*)((char*)gr->stkptr + gr->stksz)) {
@@ -1290,14 +1296,12 @@ static void crn_fault_detect_handler(int sig, siginfo_t* si, void* uctx) {
             size_t len = (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf)-1);
             (void)!write(STDERR_FILENO, buf, len);
         }
+        // 真溢出：先交给应用自己的 handler（取证/日志），返回则兜底退出。
+        // 不能直接返回：原指令会再次 fault。
+        crn_fault_chain(sig, si, uctx, old);
         _exit(70);
     }
 
-#ifdef SIGBUS
-    struct sigaction* old = (sig == SIGBUS) ? &crn_old_bus_sa : &crn_old_segv_sa;
-#else
-    struct sigaction* old = &crn_old_segv_sa;
-#endif
     crn_fault_chain(sig, si, uctx, old);
 }
 #endif
@@ -2240,6 +2244,11 @@ void crn_gc_push_other_roots1(void) {
             // GC_remove_roots(gr->stack.sptr, gr->stack.sptr + 1);
             // GC_add_roots(gr->stack.sptr, ((void*)((uintptr_t)gr->stack.sptr) + 130000));
             GC_push_all_eager(stktop, stkbtm);
+#ifdef CORO_LIBCO89
+            // libco 把寄存器上下文保存在栈底 handle 页，[top-used, top) 覆盖不到；
+            // 必须把它也作为根，否则寄存器里唯一的指针会被提前回收。
+            GC_push_all_eager(gr->stkptr, (char*)gr->stkptr + gr->guardsize);
+#endif
             // GC_push_all_eager(stktop, stkbtm); // enable after setbottom works
             // stop-world 下该 fiber 已停、栈稳定，可以安全 shrink。
             // 但运行中的 curgr（被 suspend 停在递归中途）stack_cur_used_size
