@@ -378,26 +378,23 @@ void crn_npreg_undo(fiber* gr, void* d) {
 //       跳过唤醒
 int crn_npreg_claim(void* d) {
     npreg_hdr* h = (npreg_hdr*)d;
-    for (;;) {
-        int old = __atomic_load_n(&h->npstate, __ATOMIC_ACQUIRE);
-        // 已被认领/收尾/接管：只读不写。drain 可能正在释放 d，
-        // 旧代码的 exchange 会写坏已归还的 GC 内存。
-        if (old & (NPREG_CLAIMED | NPREG_DONE | NPREG_DRAINING)) { return 0; }
-        int exp = old;
-        // 只做 REGD(±DYING) -> 同值|CLAIMED 的 CAS，保留 DYING 位；
-        // 与 drain 的 fetch_or(DYING) 语义一致。
-        if (__atomic_compare_exchange_n(&h->npstate, &exp, old | NPREG_CLAIMED,
-                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (old & NPREG_DYING) { return 2; }
-            return 1;
-        }
+    int old = atomic_getint(&h->npstate);
+    // 已被认领/收尾/接管：只读不写。drain 可能正在释放 d，
+    // 旧代码的 exchange 会写坏已归还的 GC 内存。
+    if (old & (NPREG_CLAIMED | NPREG_DONE | NPREG_DRAINING)) { return 0; }
+    // 只做 REGD(±DYING) -> 同值|CLAIMED 的 CAS，保留 DYING 位。
+    // 失败即返回，不再重读可能已释放的内存。
+    if (atomic_casint(&h->npstate, old, old | NPREG_CLAIMED)) {
+        if (old & NPREG_DYING) { return 2; }
+        return 1;
     }
+    return 0;
 }
 // loop 线程回调收尾调用：标记 DONE，条目留给下一次 drain 释放
 // （本 fiber 已销毁时无人再 drain，弃置给 GC）
 void crn_npreg_done(void* d) {
     npreg_hdr* h = (npreg_hdr*)d;
-    __atomic_store_n(&h->npstate, NPREG_DONE, __ATOMIC_RELEASE);
+    atomic_setint(&h->npstate, NPREG_DONE);
 }
 // machine 线程调用（destroy 兜底 / poll 每轮清理）。返回释放条数。
 // 遍历链表安全：节点只由本线程释放，在途回调只碰状态字不改链。
@@ -408,26 +405,26 @@ int crn_npreg_drain(fiber* gr, void (*free_fn)(void* d)) {
     while (p != nilptr) {
         npreg_hdr* h = (npreg_hdr*)p;
         void* nxt = h->npnext;   // 先取 next：free_fn 会释放节点
-        int st = __atomic_load_n(&h->npstate, __ATOMIC_ACQUIRE);
+        int st = atomic_getint(&h->npstate);
         if (st == NPREG_REGD) {
             // 0 -> DRAINING 抢归属：抢到才释放；被并发回调抢走则置 DYING
             // 让其跳过唤醒（回调从不释放 evdata，条目弃置给 GC）
-            int exp = NPREG_REGD;
-            if (__atomic_compare_exchange_n(&h->npstate, &exp, NPREG_DRAINING,
-                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (atomic_casint(&h->npstate, NPREG_REGD, NPREG_DRAINING)) {
                 if (free_fn != nilptr) { free_fn(p); }
                 n++;
             } else {
-                __atomic_fetch_or(&h->npstate, NPREG_DYING, __ATOMIC_ACQ_REL);
+                atomic_orint(&h->npstate, NPREG_DYING);
             }
         } else if (st == NPREG_DONE) {
             // 回调已收尾（event 已由其释放）：只回收 evdata
             if (free_fn != nilptr) { free_fn(p); }
             n++;
         } else if (st & NPREG_CLAIMED) {
-            // 在途回调：置 DYING 让它跳过唤醒；条目不再动（弃置给 GC
-            // 或下一次 drain）
-            __atomic_fetch_or(&h->npstate, NPREG_DYING, __ATOMIC_ACQ_REL);
+            // 在途回调：置 DYING 让它跳过唤醒；nphead 引用由本线程归还。
+            // 回调仍持有 event 引用，free_fn 此时只许释放链表引用，不能释放对象。
+            atomic_orint(&h->npstate, NPREG_DYING);
+            if (free_fn != nilptr) { free_fn(p); }
+            n++;
         }
         p = nxt;
     }
@@ -444,7 +441,7 @@ int crn_npreg_drain_done(fiber* gr, void (*free_fn)(void* d)) {
         npreg_hdr* h = (npreg_hdr*)*link;
         // acquire 配对回调末尾 crn_npreg_done 的 release：看到 DONE 即表示
         // 回调已 event_free 并拷走全部字段，此后不再触碰 d。
-        int st = __atomic_load_n(&h->npstate, __ATOMIC_ACQUIRE);
+        int st = atomic_getint(&h->npstate);
         if (st == NPREG_DONE) {
             void* taken = *link;
             *link = h->npnext;   // 先摘链再释放
@@ -466,19 +463,17 @@ int crn_npreg_take(fiber* gr, void** arr, int cap) {
     while (*link != nilptr) {
         npreg_hdr* h = (npreg_hdr*)*link;
         if (n >= cap) { break; }
-        int st = __atomic_load_n(&h->npstate, __ATOMIC_ACQUIRE);
+        int st = atomic_getint(&h->npstate);
         if (st == NPREG_REGD) {
-            int exp = NPREG_REGD;
-            if (__atomic_compare_exchange_n(&h->npstate, &exp, NPREG_DRAINING,
-                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (atomic_casint(&h->npstate, NPREG_REGD, NPREG_DRAINING)) {
                 void* taken = *link;
                 *link = h->npnext;   // 摘除
                 arr[n++] = taken;
                 continue;
             }
-            __atomic_fetch_or(&h->npstate, NPREG_DYING, __ATOMIC_ACQ_REL);
+            atomic_orint(&h->npstate, NPREG_DYING);
         } else if (st & NPREG_CLAIMED) {
-            __atomic_fetch_or(&h->npstate, NPREG_DYING, __ATOMIC_ACQ_REL);
+            atomic_orint(&h->npstate, NPREG_DYING);
         } else if (st == NPREG_DONE) {
             if (n >= cap) { break; }
             // 回调已收尾：obj 已由唤醒路径释放，令牌本体摘除弃置（GC）
@@ -499,7 +494,7 @@ int crn_npreg_take_done(fiber* gr, void** arr, int cap) {
     while (*link != nilptr) {
         if (n >= cap) { break; }
         npreg_hdr* h = (npreg_hdr*)*link;
-        int st = __atomic_load_n(&h->npstate, __ATOMIC_ACQUIRE);
+        int st = atomic_getint(&h->npstate);
         if (st == NPREG_DONE) {
             void* taken = *link;
             *link = h->npnext;

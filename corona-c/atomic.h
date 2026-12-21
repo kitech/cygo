@@ -7,6 +7,7 @@
 #include <stdbool.h>
 
 int atomic_addint(int* v, int delta);
+int atomic_orint(int* v, int bits);
 uint32_t atomic_addu32(uint32_t* v, uint32_t delta);
 uint32_t atomic_subu32(uint32_t* v, uint32_t delta);
 int32_t atomic_addi32(int32_t* v, int32_t delta) ;

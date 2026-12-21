@@ -10,6 +10,11 @@ int atomic_addint(int* v, int delta) {
     crn_atomic_byptr(int, vp, v);
     return atomic_fetch_add(vp, delta);
 }
+
+int atomic_orint(int* v, int bits) {
+    crn_atomic_byptr(int, vp, v);
+    return atomic_fetch_or(vp, bits);
+}
 uint32_t atomic_addu32(uint32_t* v, uint32_t delta) {
     crn_atomic_byptr(uint32_t, vp, v);
     return atomic_fetch_add(vp, delta);

@@ -22,6 +22,7 @@
 
 #include "coronagc.h"
 #include "coronapriv.h"
+#include "crnref.h"
 #include "futex.h"
 #include "yieldtypes.h"
 
@@ -154,6 +155,7 @@ typedef struct evdata {
     int *errcode;
     struct timeval tv;
     struct event* evt;
+    crn_refcnt refs; // event 引用 + nphead 引用，唯一销毁点是 dec 到 0
 } evdata;
 
 static void atstgc_finalizer_fn(evdata* obj, void* cbdata) {
@@ -172,6 +174,7 @@ evdata* evdata_new(int evtyp, void* data) {
     evdata* d = crn_gc_malloc(sizeof(evdata));
     d->evtyp = evtyp;
     d->data = data;
+    crn_ref_init(&d->refs); // nphead 引用
     // GC_register_finalizer(d, atstgc_finalizer_fn, nilptr, nilptr, nilptr);
     return d;
 }
@@ -187,8 +190,13 @@ void evdata_free(evdata* d) {
 // 再释放 evdata。DONE 条目的 evt 已被回调清空，只回收 evdata。
 static void np_ev_free_evdata(void* vd) {
     evdata* d = (evdata*)vd;
-    if (d->evt != nilptr) { event_free(d->evt); d->evt = nilptr; }
-    evdata_free(d);
+    int st = atomic_getint(&d->np.npstate);
+    // DNS 的 event 引用由回调归还（cancel 之后回调仍会运行），这里只处理 I/O/timer。
+    if (st == NPREG_DRAINING && d->evtyp != EV_DNS_RESOLV) {
+        if (d->evt != nilptr) { event_free(d->evt); d->evt = nilptr; }
+        if (crn_ref_dec(&d->refs)) { evdata_free(d); return; }
+    }
+    if (crn_ref_dec(&d->refs)) { evdata_free(d); }
 }
 // 取消该 fiber 的全部未决事件：crn_fiber_destroy（兜底）与 __poll/
 // __select 唤醒后的兄弟清理（iohook.c）调用。无锁：见 datstu.c 线程纪律。
@@ -250,6 +258,7 @@ void netpoller_evwatcher_cb(evutil_socket_t fd, short events, void* arg) {
     // evdata 不在此释放（无锁纪律：只有该 fiber 的 machine 线程释放它）。
     // 标记 DONE，留给下一次 drain；fiber 已销毁则弃置给 GC 回收。
     crn_npreg_done(d);
+    if (crn_ref_dec(&d->refs)) { evdata_free(d); }
 }
 
 extern void crn_pre_gclock_proc(const char* funcname);
@@ -270,6 +279,7 @@ void netpoller_readfd(evutil_socket_t fd, int ytype, fiber* gr) {
     d->evt = evt;
     // 登记必须先于武装(event_add)：零/纳秒级事件可能在 add 返回前就被
     // netpoller 线程触发，回调 claim 不到登记会静默丢唤醒
+    crn_ref_inc(&d->refs); // event 引用：必须在武装前建立
     crn_npreg_add(gr, d);
     crn_pre_gclock_proc(__func__);
     int rv = event_add(evt, &d->tv);
@@ -305,6 +315,7 @@ void netpoller_writefd(evutil_socket_t fd, int ytype, fiber* gr) {
     struct event* evt = event_new(np->loop, fd, EV_WRITE|EV_CLOSED, netpoller_evwatcher_cb, d);
     d->evt = evt;
     // 登记必须先于武装：见 netpoller_readfd 同注
+    crn_ref_inc(&d->refs); // event 引用：必须在武装前建立
     crn_npreg_add(gr, d);
     crn_pre_gclock_proc(__func__);
     int rv = event_add(evt, &d->tv);
@@ -338,6 +349,7 @@ void netpoller_timer(int64_t ns, int ytype, fiber* gr) {
     d->evt = tmer;
     // 登记必须先于武装：零纳秒定时器（sleep(0)/crn_sched 等）可能在
     // evtimer_add 返回前就被 netpoller 线程触发，claim 不到=丢唤醒
+    crn_ref_inc(&d->refs); // event 引用：必须在武装前建立
     crn_npreg_add(gr, d);
     crn_pre_gclock_proc(__func__);
     int rv = evtimer_add(tmer, &d->tv);
@@ -409,7 +421,11 @@ void evdns_resolv_cbproc(int errcode, struct evutil_addrinfo *addr, void *ptr)
     evdata* d = (evdata*)ptr;
     // 同 netpoller_evwatcher_cb：先认领（0=drain 已接管即返回，2=销毁中不唤醒）
     int nprv = crn_npreg_claim(d);
-    if (nprv == 0) { return; }
+    if (nprv == 0) {
+        // DNS 的 event 引用由本回调归还（cancel 之后回调仍会运行）
+        if (crn_ref_dec(&d->refs)) { evdata_free(d); }
+        return;
+    }
     fiber* gr = (fiber*)d->data;
     void* dd = d->data;
     int ytype = d->ytype;
@@ -437,6 +453,7 @@ void evdns_resolv_cbproc(int errcode, struct evutil_addrinfo *addr, void *ptr)
         lwarn("oops, seems gr gone %d\n", grid);
         if (resout != nilptr) { freeaddrinfo(resout); }
         crn_npreg_done(d);
+        if (crn_ref_dec(&d->refs)) { evdata_free(d); }
         return;
     }
     // void* chkderef = *resout2; // FIXME deref crash
@@ -445,6 +462,7 @@ void evdns_resolv_cbproc(int errcode, struct evutil_addrinfo *addr, void *ptr)
     // linfo("resolved resume %d\n", grid);
     crn_npreg_done(d);
     crn_procer_resume_one(dd, ytype, grid, mcid);
+    if (crn_ref_dec(&d->refs)) { evdata_free(d); }
 }
 
 // addr call free
@@ -476,6 +494,7 @@ void* netpoller_dnsresolv(const char* hostname, int ytype, fiber* gr, struct add
     // 登记要先于 evdns_getaddrinfo：后者可能同步内联回调（req==NULL 时），
     // 内联回调会立即 claim+释放，登记在后会把已释放指针留在表里
     crn_npreg_add(gr, d);
+    crn_ref_inc(&d->refs); // request 引用：evdns 可能同步回调
 
     crn_pre_gclock_proc(__func__);
     req = evdns_getaddrinfo(np->dnsbase, hostname, NULL /* no service name given */,
