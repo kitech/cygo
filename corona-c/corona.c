@@ -2135,6 +2135,11 @@ static gcfunc_hooks crngc_funcs;
 // 线程普通栈。init 时记录栈顶与当时 SP：二者之间均已映射，读取不会越界。
 static void* g_main_stk_top = 0;
 static void* g_main_stk_sp = 0;
+// fix main thread alterstack and gc scan
+#if !defined(_WIN32)
+static pthread_t g_main_pthread;
+static int g_main_pthread_valid = 0;
+#endif
 
 // FIXME 导致过早回收？？？
 // this callback function run on stoped world
@@ -2155,12 +2160,18 @@ void crn_gc_push_other_roots1(void) {
                 GC_set_stackbottom(mc->gchandle, &mc->stksb);
             }
         }
-        // 收集线程是 machine 时（gcurmcid__!=0），主线程被停在 altstack 上，
-        // BDWGC 会跳过其普通栈，这里显式补扫 [init SP, 栈顶)。
-        if (gcurmcid__ != 0 && g_main_stk_sp != 0 && g_main_stk_top != 0
+        // 主线程被 GC suspend 在 altstack 上时，Linux BDWGC 只扫 altstack，
+        // 跳过主线程普通栈。收集线程可能是 corona machine/fiber，也可能是
+        // 普通 V spawn pthread（此时 gcurmcid__ == 0）；只要收集线程不是
+        // 主线程自身，都必须显式补扫主线程普通栈。
+#if !defined(_WIN32)
+        if (g_main_pthread_valid
+            && !pthread_equal(pthread_self(), g_main_pthread)
+            && g_main_stk_sp != 0 && g_main_stk_top != 0
             && (char*)g_main_stk_top > (char*)g_main_stk_sp) {
             GC_push_all_eager(g_main_stk_sp, g_main_stk_top);
         }
+#endif
     }
     if (crngc_funcs.push_other_roots != 0) { crngc_funcs.push_other_roots(); }
     if (nr == nilptr) return;
@@ -2812,6 +2823,10 @@ static void crn_ignore_signal(int signo) {
 bool gcinited = false;
 static
 void crn_init_intern() {
+#if !defined(_WIN32)
+    g_main_pthread = pthread_self();
+    g_main_pthread_valid = 1;
+#endif
     // extern void crn_dump_libc_plt(); crn_dump_libc_plt();
     // extern int install_hook_function(); install_hook_function();
     // exit(-1);
