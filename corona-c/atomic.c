@@ -14,6 +14,10 @@ uint32_t atomic_addu32(uint32_t* v, uint32_t delta) {
     crn_atomic_byptr(uint32_t, vp, v);
     return atomic_fetch_add(vp, delta);
 }
+uint32_t atomic_subu32(uint32_t* v, uint32_t delta) {
+    crn_atomic_byptr(uint32_t, vp, v);
+    return atomic_fetch_sub(vp, delta);
+}
 int32_t atomic_addi32(int32_t* v, int32_t delta) {
     crn_atomic_byptr(int32_t, vp, v);
     return atomic_fetch_add(vp, delta);

@@ -8,6 +8,7 @@
 
 int atomic_addint(int* v, int delta);
 uint32_t atomic_addu32(uint32_t* v, uint32_t delta);
+uint32_t atomic_subu32(uint32_t* v, uint32_t delta);
 int32_t atomic_addi32(int32_t* v, int32_t delta) ;
 uint64_t atomic_addu64(uint64_t* v, uint64_t delta);
 int64_t atomic_addi64(int64_t* v, int64_t delta) ;
