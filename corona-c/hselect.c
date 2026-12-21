@@ -99,7 +99,7 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
     seldone = 0;
     for (int i = 0; i < ncases; i++) {
         if (cas0[i] != nilptr && cas0[i]->hcdt != nilptr) {
-            atomic_setint(&cas0[i]->hcdt->success, 0);
+            cxatomic_setint(&cas0[i]->hcdt->success, 0);
             cas0[i]->hcdt->frombuf = 0;
         }
     }
@@ -242,7 +242,7 @@ bool crn_selectgo(int* rcasi, crn_scase** cas0, uint16_t* order0, int ncases) {
         if (sk->kind == caseNil || sk->kind == caseDefault) continue;
 
         // cas was set to nilptr before this loop; use this case's own hcdt
-        int wonsk = atomic_getint(&sk->hcdt->success);
+        int wonsk = cxatomic_getint(&sk->hcdt->success);
         if (wonsk) {
             wkgr = sk->hcdt->wokeby;
             wkhc = sk->hcdt->wokehc;

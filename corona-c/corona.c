@@ -1,5 +1,5 @@
 
-#include "atomic.h"
+#include "cxatomic.h"
 #include "corona_util.h"
 #include "coronagc.h"
 #include "futex.h"
@@ -150,10 +150,10 @@ void crn_machine_grtorunq(machine* mc, int id);
 
 static int crn_nxtid(corona* nr) {
     while(true) {
-        int id = atomic_addint(&nr->gridno, 1);
+        int id = cxatomic_addint(&nr->gridno, 1);
         if (id <= 0) {
             lwarn("gridno overflow %d\n", id);
-            atomic_casint(&nr->gridno, id, 0);
+            cxatomic_casint(&nr->gridno, id, 0);
             continue;
         }
         // register the id atomically; on collision try the next one.
@@ -269,9 +269,9 @@ static int crn_stack_try_grow(fiber* gr, void* fault_addr) {
 #endif
     gr->guard_off = newg - base;
     int used = (int)(top - (newg + P));
-    atomic_setint((int*)&gr->used_stksz, used);
+    cxatomic_setint((int*)&gr->used_stksz, used);
     if (used > gr->stack_max_used_size) gr->stack_max_used_size = used;
-    atomic_addint(&gr->stack_grow_count, 1);
+    cxatomic_addint(&gr->stack_grow_count, 1);
 
     char buf[192];
     int n = snprintf(buf, sizeof(buf),
@@ -333,8 +333,8 @@ static int crn_stack_try_shrink(fiber* gr, int used) {
     gr->guard_off = newg - base;
     // 记录新的可用区大小（而非当前用量）：yield 返回后协程保存上下文会用到
     // 更深的栈帧，GC 若按 used 只扫一段会漏根；扫满保留区是安全的。
-    atomic_setint((int*)&gr->used_stksz, (int)target);
-    atomic_addint(&gr->stack_shrink_count, 1);
+    cxatomic_setint((int*)&gr->used_stksz, (int)target);
+    cxatomic_addint(&gr->stack_shrink_count, 1);
 
     // 本函数现在从 GC stop-world 调用，不能走 linfo（可能拿锁/分配）；
     // 与 crn_stack_try_grow 一样用 snprintf + write(2)。
@@ -437,15 +437,15 @@ fiber* crn_fiber_new(int id, coro_func fn, void* arg) {
 }
 static void crn_fiber_setstate(fiber* gr, grstate state) {
     assert(sizeof(grstate) == sizeof(int));
-    atomic_setint((int*)(&gr->state), (int)state);
+    cxatomic_setint((int*)(&gr->state), (int)state);
 }
 static bool crn_fiber_setstate2(fiber* gr, grstate state, grstate oldst) {
     assert(sizeof(grstate) == sizeof(int));
-    return atomic_casint((int*)(&gr->state), (int)oldst, (int)state);
+    return cxatomic_casint((int*)(&gr->state), (int)oldst, (int)state);
 }
 static grstate crn_fiber_getstate(fiber* gr) {
     assert(sizeof(grstate) == sizeof(int));
-    return atomic_getint((int*)(&gr->state));
+    return cxatomic_getint((int*)(&gr->state));
 }
 // alloc stack and context
 void crn_fiber_new2(fiber*gr, size_t stksz) {
@@ -632,7 +632,7 @@ void crn_fiber_destroy(fiber* gr) {
     }
     void* optr = gr;
     crn_gc_free(gr); // malloc/calloc分配的不能用GC_FREE()释放
-    atomic_addint(&gnr__->instats.fiber_dtorcnt, 1);
+    cxatomic_addint(&gnr__->instats.fiber_dtorcnt, 1);
     ldebug("fiber freed %d-%d %p\n", grid, mcid, optr);
 }
 
@@ -759,19 +759,19 @@ static int crn_check_mchs_cb(uintptr_t key, void *val, void *arg) {
 // 置 switching 前确认无 writer，置位后复查关闭采样竞态。
 static void crn_switch_begin(machine* mc) {
     for (;;) {
-        while (atomic_getint(&crn_gc_states.stopworld) != 0) {
+        while (cxatomic_getint(&crn_gc_states.stopworld) != 0) {
             crn_sleepms_nohook(2); // ~2ms
         }
-        atomic_addint(&mc->switching, 1);
-        if (atomic_getint(&crn_gc_states.stopworld) == 0) break;
-        atomic_addint(&mc->switching, -1);
+        cxatomic_addint(&mc->switching, 1);
+        if (cxatomic_getint(&crn_gc_states.stopworld) == 0) break;
+        cxatomic_addint(&mc->switching, -1);
     }
     mc->sw_begin++;
 }
 
 static void crn_switch_end(machine* mc) {
     mc->sw_end++;
-    atomic_addint(&mc->switching, -1);
+    cxatomic_addint(&mc->switching, -1);
 }
 
 // Allocation-free equivalent of crn_check_mchs() for the fiber yield path.
@@ -821,8 +821,8 @@ void crn_fiber_forward(void* arg) {
 // 一定是从ctx0跳过来的，因为所有的fibers是由调度器发起 run/resume/suspend，而不是其中某一个fiber发起
 void crn_fiber_run_first(fiber* gr) {
     // first run
-    assert(atomic_getint(&gr->isresume) == false);
-    atomic_setint(&gr->isresume, true);
+    assert(cxatomic_getint(&gr->isresume) == false);
+    cxatomic_setint(&gr->isresume, true);
     // 对-DCORO_PTHREAD来说，这句是真正开始执行
     // linfo("arg %p, fid %d \n", gr->arg, gr->id);
     corowp_create(&gr->coctx, crn_fiber_forward, gr, gr->stack.sptr, gr->stack.ssze);
@@ -859,7 +859,7 @@ void crn_fiber_resume(fiber* gr) {
 
 void crn_fiber_run(fiber* gr) {
     // linfo("rungr %d %d\n", gr->id, gr->isresume);
-    if (atomic_getint(&gr->isresume) == true) {
+    if (cxatomic_getint(&gr->isresume) == true) {
         crn_fiber_resume(gr);
     } else {
         crn_fiber_run_first(gr);
@@ -910,10 +910,10 @@ void crn_fiber_resume_xthread(fiber* gr, int ytype) {
         // The fiber is still running and has not parked yet. Record a pending
         // wake so its next suspend returns immediately instead of parking;
         // simply dropping it here loses the wakeup and the peer parks forever.
-        atomic_setint(&gr->wake_pending, 1);
+        cxatomic_setint(&gr->wake_pending, 1);
         if (crn_fiber_getstate(gr) != executing) {
             // it parked in the meantime: cancel pending and wake normally
-            atomic_setint(&gr->wake_pending, 0);
+            cxatomic_setint(&gr->wake_pending, 0);
             continue;
         }
         return;
@@ -941,13 +941,13 @@ void crn_fiber_suspend(fiber* gr) {
     crn_set_frame(gr->savefrm);
     gettimeofday(&gr->pktime, nilptr);
     crn_fiber_setstate(gr,waiting);
-    if (atomic_getint(&gr->wake_pending) != 0) {
+    if (cxatomic_getint(&gr->wake_pending) != 0) {
         // a cross-thread resume arrived while we were still executing;
         // consume it and keep running instead of parking (lost-wakeup fix).
         // NOTE: this suspend never reaches the machine loop, so the yieldinfo
         // recorded by crn_procer_yield(_multi) must be cleared here, otherwise
         // the next yield_multi asserts on yinfo.seted != false.
-        atomic_setint(&gr->wake_pending, 0);
+        cxatomic_setint(&gr->wake_pending, 0);
         crn_fiber_setstate(gr, executing);
         machine* mcp = crn_machine_get(gr->mcid);
         if (mcp != nilptr) { memset(&mcp->yinfo, 0, sizeof(mcp->yinfo)); }
@@ -1160,7 +1160,7 @@ void crn_machine_signal(machine* mc) {
     }
     // 必须在取 pkmu 之前自增：配合 waiter 在持 pkmu 时比较快照，
     // 覆盖“signal 落在 parking=true 与 cond_wait 之间”的丢唤醒窗口。
-    atomic_addi64(&mc->wake_epoch, 1);
+    cxatomic_addi64(&mc->wake_epoch, 1);
     pmutex_lock(&mc->pkmu);
     int rv = pcond_signal(&mc->pkcd);
     pmutex_unlock(&mc->pkmu);
@@ -1436,7 +1436,7 @@ void crn_lock_osthread() {
     gr->lock_osthr = 1;
 }
 
-// int crn_num_fibers() { return atomic_getint(gnr__); }
+// int crn_num_fibers() { return cxatomic_getint(gnr__); }
 // procer internal API
 int crn_post_sized(coro_func fn, void*arg, size_t stksz) {
     linfo("fn=%p, arg=%p %d\n", fn, arg, gnr__->gridno+1);
@@ -1462,7 +1462,7 @@ int crn_post_sized(coro_func fn, void*arg, size_t stksz) {
     if (qsz > 128) {
         linfo("wow so many ngrs %d\n", qsz);
     }
-    atomic_addi64(&mc->wake_epoch, 1); // 与 crn_machine_signal 同上
+    cxatomic_addi64(&mc->wake_epoch, 1); // 与 crn_machine_signal 同上
     pmutex_lock(&mc->pkmu);
     pcond_signal(&mc->pkcd);
     pmutex_unlock(&mc->pkmu);
@@ -1526,7 +1526,7 @@ static void* crn_procer1(void*arg) {
 
 
     for (;;) {
-        int64_t wake_epoch = atomic_geti64(&mc->wake_epoch);
+        int64_t wake_epoch = cxatomic_geti64(&mc->wake_epoch);
         int newgn = crnqueue_size(mc->ngrs);
         int oldgn = crnmap_size(mc->grs);
         if (newgn == 0 && oldgn == 0) {
@@ -1534,7 +1534,7 @@ static void* crn_procer1(void*arg) {
             mc->parking = true;
             // 丢唤醒防护：只比较快照，不在 pkmu 下调用取队列锁的函数
             // （crn_post_sized 先入 ngrs 再自增 epoch 再 signal）。
-            if (atomic_geti64(&mc->wake_epoch) == wake_epoch) {
+            if (cxatomic_geti64(&mc->wake_epoch) == wake_epoch) {
 	    struct timespec ts = {0};
 	    clock_gettime(CLOCK_REALTIME, &ts); // absolute time
 	    ts.tv_sec += 3600*24*365; // timeout period
@@ -1728,7 +1728,7 @@ int crn_sched_run_one(machine* mc, fiber* rungr) {
     rungr->gchandle = mc->gchandle;
     rungr->mcid = mc->id;
     rungr->savefrm = mc->savefrm;
-    mc->sw_rf = !atomic_getint(&rungr->isresume);
+    mc->sw_rf = !cxatomic_getint(&rungr->isresume);
     mc->sw_site = 1;
     crn_switch_begin(mc);
     mc->curgr = rungr;
@@ -1844,11 +1844,11 @@ static void* crn_procerx(void*arg) {
         mc = crn_machine_get(gcurmcid__);
         assert (mc->id == gcurmcid__);
         // check global queue
-        bool stopworld = atomic_getint(&gnr__->stopworld);
+        bool stopworld = cxatomic_getint(&gnr__->stopworld);
 	stopworld = false;
         // park 丢唤醒防护：在检查 runq 之前取唤醒代数（不持 pkmu、不取
         // runq 锁），park 时持 pkmu 只比较该快照。
-        int64_t wake_epoch = atomic_geti64(&mc->wake_epoch);
+        int64_t wake_epoch = cxatomic_geti64(&mc->wake_epoch);
         if (!stopworld) {
             fiber* rungr = nilptr;
             rungr = crn_sched_get_ready_one(mc);
@@ -1879,7 +1879,7 @@ static void* crn_procerx(void*arg) {
             }
             // linfo("no task, parking... %d by %d\n", mc->id, stopworld);
 
-            int rv = atomic_casint(&mc->parking, false, true);
+            int rv = cxatomic_casint(&mc->parking, false, true);
             assert(rv == true);
             rv = pmutex_lock(&mc->pkmu);
             assert(rv==0);
@@ -1887,11 +1887,11 @@ static void* crn_procerx(void*arg) {
             // 否则 cond_wait 会收到随后的 signal。此处只读 epoch，不调
             // crnunique_size()，避免 pkmu -> runq锁 与 netpoller 的
             // runq锁 -> GC锁、GC锁 -> pkmu 形成锁序环（曾致 main2 死锁）。
-            if (atomic_geti64(&mc->wake_epoch) == wake_epoch) {
+            if (cxatomic_geti64(&mc->wake_epoch) == wake_epoch) {
                 rv = pcond_wait(&mc->pkcd, &mc->pkmu);
                 assert(rv==0);
             }
-            rv = atomic_casint(&mc->parking, true, false);
+            rv = cxatomic_casint(&mc->parking, true, false);
             assert(rv == true);
             pmutex_unlock(&mc->pkmu);
         }
@@ -1921,7 +1921,7 @@ static int crn_fiber_mark_curstk_used(fiber* gr) {
     }
     // 记录本次 yield 的实际用量：GC stop-world 时据此判断能否 shrink，
     // 不能用 used_stksz（它是保守扫描 high-water，grow 后等于 committed）。
-    atomic_setint((int*)&gr->stack_cur_used_size, used_stksz);
+    cxatomic_setint((int*)&gr->stack_cur_used_size, used_stksz);
     if (used_stksz > gr->used_stksz) {
         int oldused = gr->used_stksz;
         gr->used_stksz = used_stksz;
@@ -1950,7 +1950,7 @@ int crn_procer_yield(int64_t fd, int ytype) {
     if (ytype == YIELD_TYPE_SLEEP || ytype == YIELD_TYPE_USLEEP || ytype == YIELD_TYPE_NANOSLEEP) {
         // for GC_collect_a_little -> usleep()
         extern int crn_gc_deadlock_detect1();
-        if (atomic_getint(&crn_gc_states.stopworld)==1) {
+        if (cxatomic_getint(&crn_gc_states.stopworld)==1) {
             lwarn("stopworld little danger %d\n", fd);
             // bionic usleep() internally calls nanosleep(), which is also
             // intercepted by iohook and would yield again.  Call the real
@@ -2211,10 +2211,10 @@ void crn_gc_push_other_roots1(void) {
             // stop-world 已生效，shrink 在本函数 push 之后做，安全。
             // GC thread reads a fiber-side written field: use atomic read
             // to avoid the (benign) data race UB; read once and reuse
-            int grstate = atomic_getint((int*)&gr->state);
+            int grstate = cxatomic_getint((int*)&gr->state);
             executing_cnt += grstate == executing ? 1 : 0;
 
-            int used = atomic_getint((int*)&gr->used_stksz);
+            int used = cxatomic_getint((int*)&gr->used_stksz);
             // shrink 会把 committed 调小；used_stksz 可能仍是 shrink 前的
             // 较大值。扫描起点不能低于当前 guard，否则 GC_push_all_eager
             // 会读到 PROT_NONE 的 guard/reserve。
@@ -2246,7 +2246,7 @@ void crn_gc_push_other_roots1(void) {
             // 仍是上次 yield 的过期值，按它缩会把活跃栈帧 madvise 清零
             // （canary 被破坏）；只有已 park 的 fiber 用量才准确。
             if (gr != mc->curgr) {
-                int cur = atomic_getint((int*)&gr->stack_cur_used_size);
+                int cur = cxatomic_getint((int*)&gr->stack_cur_used_size);
                 if (cur > 0) crn_stack_try_shrink(gr, cur);
             }
         }
@@ -2268,10 +2268,10 @@ static bool crn_machine_all_parking(int nochkid) {
         if (i == nochkid) { continue; }
         machine* mc = crn_machine_get_nolk(i);
         // linfo2("mcid=%d mc=%p pk=%d\n", i, mc, mc->parking);
-        if (atomic_getint(&mc->parking) == true) {
+        if (cxatomic_getint(&mc->parking) == true) {
             continue;
         }
-        int lkcnt = atomic_getint(&mc->wantgclock);
+        int lkcnt = cxatomic_getint(&mc->wantgclock);
         if (lkcnt > 0) {
             linfo2("wantgclock, as safepoint %d %d\n", i, lkcnt);
         }else{
@@ -2357,7 +2357,7 @@ static void crn_gc_start_proc() {
     // linfo2("gc start %d\n", crn_gettid());
     corona* nr = crn_get();
     if (nr == nilptr || (nr != nilptr && nr->inited == false)) return;
-    int rv = atomic_casint(&nr->stopworld,0,1);
+    int rv = cxatomic_casint(&nr->stopworld,0,1);
     if (rv == false) {
     }
     assert(rv == true);
@@ -2386,7 +2386,7 @@ static void crn_gc_stop_proc() {
     }
     // GC_alloc_lock();
 
-    int rv = atomic_casint(&nr->stopworld,1,0);
+    int rv = cxatomic_casint(&nr->stopworld,1,0);
     assert(rv == true);
 
     // try active procer
@@ -2447,7 +2447,7 @@ static int crn_diag_hex(char* b, uintptr_t v) {
 // handler func split out, compared to v1
 static
 void crn_gc_on_collection_event2(GC_EventType evty) {
-    if (atomic_getint(&crn_gc_states.stopworld)==1 ) {
+    if (cxatomic_getint(&crn_gc_states.stopworld)==1 ) {
         // cannot use linfo or deadlock often
     // printf("onclctev2: %d=%s, oldev=%d=%s, mcid=%d\n", evty, crn_gc_event_name(evty), crn_gc_states.eventno, crn_gc_event_name(crn_gc_states.eventno), gcurmcid__);
     }else{
@@ -2459,7 +2459,7 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
     crn_gc_states.eventno = evty;
     switch (evty) {
     case GC_EVENT_START: /* COLLECTION */
-    bv = atomic_casint(&crn_gc_states.incollect, 0, 1); assert(bv);
+    bv = cxatomic_casint(&crn_gc_states.incollect, 0, 1); assert(bv);
     crn_gc_start_proc();
     break;
     case GC_EVENT_MARK_START:
@@ -2471,11 +2471,11 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
     case GC_EVENT_RECLAIM_END:
     break;
     case GC_EVENT_END: /* COLLECTION */
-    bv = atomic_casint(&crn_gc_states.incollect, 1, 0); assert(bv);
+    bv = cxatomic_casint(&crn_gc_states.incollect, 1, 0); assert(bv);
     crn_gc_stop_proc();
     break;
     case GC_EVENT_PRE_STOP_WORLD: /* STOPWORLD_BEGIN */
-    bv = atomic_casint(&crn_gc_states.stopworld, 0, 1); assert(bv);
+    bv = cxatomic_casint(&crn_gc_states.stopworld, 0, 1); assert(bv);
     struct timespec swt0, swt1;
     clock_gettime(CLOCK_MONOTONIC, &swt0);
     int b0[6] = {0}, d0[6] = {0};
@@ -2488,7 +2488,7 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
         bool switching = false;
         for (int mcid = 1; mcid <= 5; mcid++) {
             machine* mc = crn_machine_get_nolk(mcid);
-            if (mc != nilptr && atomic_getint(&mc->switching) != 0) {
+            if (mc != nilptr && cxatomic_getint(&mc->switching) != 0) {
                 switching = true;
                 break;
             }
@@ -2502,7 +2502,7 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
         for (int mcid = 1; mcid <= 5; mcid++) {
             machine* mc2 = crn_machine_get_nolk(mcid);
             if (mc2 != nilptr) {
-                int v = atomic_getint(&mc2->switching);
+                int v = cxatomic_getint(&mc2->switching);
                 if (v != 0) {
                     bm = mcid; bv = v; bp = (int)mc2->parking;
                     fiber* fg = mc2->curgr;
@@ -2549,7 +2549,7 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
         for (int mcid = 1; mcid <= 5; mcid++) {
             machine* m3 = crn_machine_get_nolk(mcid);
             if (m3 == nilptr) continue;
-            int mv = atomic_getint(&m3->switching);
+            int mv = cxatomic_getint(&m3->switching);
             int mb = m3->sw_begin;
             int md = m3->sw_end;
             int mg = (m3->curgr != nilptr) ? m3->curgr->id : 0;
@@ -2648,13 +2648,13 @@ void crn_gc_on_collection_event2(GC_EventType evty) {
     }
     break;
     case GC_EVENT_POST_STOP_WORLD: /* STOPWORLD_END */
-    bv = atomic_casint(&crn_gc_states.stopworld2, 0, 1); assert(bv);
+    bv = cxatomic_casint(&crn_gc_states.stopworld2, 0, 1); assert(bv);
     break;
     case GC_EVENT_PRE_START_WORLD: /* STARTWORLD_BEGIN */
-    bv = atomic_casint(&crn_gc_states.stopworld2, 1, 0); assert(bv);
+    bv = cxatomic_casint(&crn_gc_states.stopworld2, 1, 0); assert(bv);
     break;
     case GC_EVENT_POST_START_WORLD: /* STARTWORLD_END */
-    bv = atomic_casint(&crn_gc_states.stopworld, 1, 0); assert(bv);
+    bv = cxatomic_casint(&crn_gc_states.stopworld, 1, 0); assert(bv);
     break;
     case GC_EVENT_THREAD_SUSPENDED:
     break;
@@ -2748,9 +2748,9 @@ void crn_pre_gclock_proc(const char* funcname) {
     if (gcurmcobj == nilptr) return;
 
     for(int i = 0; ; i++) {
-        int v = atomic_getint(&gcurmcobj->wantgclock);
+        int v = cxatomic_getint(&gcurmcobj->wantgclock);
         assert(v >= 0);
-        int rv = atomic_casint(&gcurmcobj->wantgclock, v, v+1);
+        int rv = cxatomic_casint(&gcurmcobj->wantgclock, v, v+1);
         if (rv == false && i > 9) {
             assert(rv == true);
         }
@@ -2763,9 +2763,9 @@ void crn_post_gclock_proc(const char* funcname) {
     if (gcurmcobj == nilptr) return;
 
     for(int i = 0; ; i++) {
-        int v = atomic_getint(&gcurmcobj->wantgclock);
+        int v = cxatomic_getint(&gcurmcobj->wantgclock);
         assert(v > 0);
-        int rv = atomic_casint(&gcurmcobj->wantgclock, v, v-1);
+        int rv = cxatomic_casint(&gcurmcobj->wantgclock, v, v-1);
         if (rv == false && i > 9) {
             assert(rv == true);
         }
@@ -2956,7 +2956,7 @@ static int crn_stats_snap_cb(uintptr_t key, void* val, void* arg) {
     (void)key;
     fiber* gr = (fiber*)val;
     crn_stats_snap* s = (crn_stats_snap*)arg;
-    if (atomic_getint((int*)&gr->state) == executing) {
+    if (cxatomic_getint((int*)&gr->state) == executing) {
         s->nact += 1;
     }
     s->totmem += (int)gr->stack.ssze;
@@ -2972,7 +2972,7 @@ void crn_get_stats(crn_inner_stats* st) {
     st->hooked_fncnt = crn_hooked_fncnt();
     st->sigpipe_errcnt = nr->instats.sigpipe_errcnt;
     st->mch_totcnt = 3;
-    st->fiber_dtorcnt = atomic_getint(&nr->instats.fiber_dtorcnt);
+    st->fiber_dtorcnt = cxatomic_getint(&nr->instats.fiber_dtorcnt);
     machine* mc = nilptr;
     for (int i = 5; i > 0; i --) {
         if (i == 2) continue;
@@ -3025,7 +3025,7 @@ static int crn_fiber_snap_cb(uintptr_t key, void* val, void* arg) {
         crn_fiber_info* o = &s->out[idx];
         o->id = gr->id;
         o->mcid = gr->mcid;
-        o->state = atomic_getint((int*)&gr->state);
+        o->state = cxatomic_getint((int*)&gr->state);
         o->pkreason = gr->pkreason;
         o->stksz = gr->stack.ssze;
         // crn_fiber_info.used_stksz 的语义是 high-water mark，用峰值

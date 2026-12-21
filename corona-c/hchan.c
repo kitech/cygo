@@ -24,11 +24,11 @@ void crn_hcdata_free(crn_hcdata* d) {
 }
 int crn_hcdata_tryclaim(crn_hcdata* d) {
     if (d->sel_success != nilptr) {
-        if (!atomic_casint(d->sel_success, 0, 1)) { return 0; }
-        atomic_setint(&d->success, 1);
+        if (!cxatomic_casint(d->sel_success, 0, 1)) { return 0; }
+        cxatomic_setint(&d->success, 1);
         return 1;
     }
-    return atomic_casint(&d->success, 0, 1);
+    return cxatomic_casint(&d->success, 0, 1);
 }
 void crn_hcdata_woke_set(crn_hcdata*d, fiber* wkgr, crn_hchan* hc, int wkcase, void* elem) {
     d->wokeby = wkgr;
@@ -66,7 +66,7 @@ crn_hchan* crn_hchan_new(int cap) {
 
 // TODO non fiber thread should works also
 int crn_hchan_close(crn_hchan* hc) {
-    if (!atomic_casint(&hc->closed, 0, 1)) {
+    if (!cxatomic_casint(&hc->closed, 0, 1)) {
         return true;
     }
 
@@ -132,7 +132,7 @@ int crn_hchan_close(crn_hchan* hc) {
     return true;
 }
 int crn_hchan_is_closed(crn_hchan* hc) {
-    return atomic_getint(&hc->closed);
+    return cxatomic_getint(&hc->closed);
 }
 int crn_hchan_cap(crn_hchan* hc) { return hc->cap; }
 int crn_hchan_len(crn_hchan* hc) { return chan_size(hc->c); }

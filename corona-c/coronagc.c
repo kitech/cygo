@@ -42,14 +42,14 @@ int crn_gc_ready() { return crn_pre_gclock_fn != 0; }
 #ifdef USE_BDWGC
 
 static void crn_pre_gclock(const char* funcname) {
-    int rv = atomic_addint(&crn_gc_states.ingclock, 1);
+    int rv = cxatomic_addint(&crn_gc_states.ingclock, 1);
     assert(rv >= 0);
     // if (crn_pre_gclock_fn == 0) { return ; } // temporary test
     assert(crn_pre_gclock_fn != 0);
     crn_pre_gclock_fn(funcname);
 }
 static void crn_post_gclock(const char* funcname) {
-    int rv = atomic_addint(&crn_gc_states.ingclock, -1);
+    int rv = cxatomic_addint(&crn_gc_states.ingclock, -1);
     assert(rv>0);
     // if (crn_post_gclock_fn == 0) { return ; }
     assert(crn_post_gclock_fn != 0);
@@ -89,11 +89,11 @@ int crn_sleepms_nohook(int val) {
 }
 
 int crn_gc_deadlock_detect1() {
-    if (atomic_getint(&crn_gc_states.stopworld)==1) {
-        atomic_addu64(&crn_gc_states.stwdanger, 1);
+    if (cxatomic_getint(&crn_gc_states.stopworld)==1) {
+        cxatomic_addu64(&crn_gc_states.stwdanger, 1);
         lwarn("stopworld little danger %d\n", 0);
         int waitcnt = 0;
-        while(atomic_getint(&crn_gc_states.stopworld)==1) {
+        while(cxatomic_getint(&crn_gc_states.stopworld)==1) {
             // usleep_f(1234); // ~1ms
             crn_sleepms_nohook(2); // ~2ms
             waitcnt++;
@@ -104,7 +104,7 @@ int crn_gc_deadlock_detect1() {
 }
 
 void* crn_gc_malloc(size_t size) {
-    assert(atomic_getint(&crn_gc_states.stopworld2)==0); // or deadlock
+    assert(cxatomic_getint(&crn_gc_states.stopworld2)==0); // or deadlock
     // linux only deadlock
 #ifdef __APPLE__
 #else
@@ -120,7 +120,7 @@ void* crn_gc_malloc(size_t size) {
     return ptr;
 }
 void* crn_gc_realloc(void* ptr, size_t size) {
-    assert(atomic_getint(&crn_gc_states.stopworld2)==0); // or deadlock
+    assert(cxatomic_getint(&crn_gc_states.stopworld2)==0); // or deadlock
     crn_pre_gclock(__func__);
     void* newptr = GC_REALLOC(ptr, size);
     crn_post_gclock(__func__);
@@ -178,7 +178,7 @@ void crn_gc_free_uncollectable(void* ptr) {
     crn_post_gclock(__func__);
 }
 void* crn_gc_calloc(size_t n, size_t size) {
-    // assert(atomic_getint(&crn_gc_states.incollect)==0); // or deadlock
+    // assert(cxatomic_getint(&crn_gc_states.incollect)==0); // or deadlock
     // 与 crn_gc_malloc 一致：stopworld 期间不要进 GC，否则会与自定义
     // stopworld 抢分配锁（hashtable resize 走这里，full 场景曾因此死锁）。
 #ifdef __APPLE__
@@ -193,7 +193,7 @@ void* crn_gc_calloc(size_t n, size_t size) {
     return ptr;
 }
 void* crn_gc_malloc_uncollectable(size_t size) {
-    // assert(atomic_getint(&crn_gc_states.incollect)==0); // or deadlock
+    // assert(cxatomic_getint(&crn_gc_states.incollect)==0); // or deadlock
     // 同 crn_gc_calloc：stopworld 期间不进 GC 分配路径。
 #ifdef __APPLE__
 #else

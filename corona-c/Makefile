@@ -22,7 +22,7 @@ dotos:
 	gcc ${CFLAGS} -o futex.o -c ./futex.c
 	gcc ${CFLAGS} -o corona_util.o -c corona_util.c
 	gcc ${CFLAGS} -o rxilog.o -c rxilog.c
-	gcc ${CFLAGS} -o atomic.o -c atomic.c
+	gcc ${CFLAGS} -o cxatomic.o -c cxatomic.c
 	gcc ${CFLAGS} -o szqueue.o -c szqueue.c
 	gcc ${CFLAGS} -o chan.o -c chan.c
 	gcc ${CFLAGS} -o hchan.o -c hchan.c
@@ -36,10 +36,10 @@ dotos:
 	gcc ${CFLAGS} -o functrace.o -c functrace.c
 
 all: dotos
-	gcc -o corona functrace.o main.o corona.o coronagc.o netpoller_event.o hselect.o hchan.o chan.o szqueue.o atomic.o rxilog.o corona_util.o futex.o hookcb.o hook.o corowp.o coro.o ${LDFLAGS}
+	gcc -o corona functrace.o main.o corona.o coronagc.o netpoller_event.o hselect.o hchan.o chan.o szqueue.o cxatomic.o rxilog.o corona_util.o futex.o hookcb.o hook.o corowp.o coro.o ${LDFLAGS}
 
 lcrn: dotos
-	ar rcs libcorona.a functrace.o main.o corona.o coronagc.o netpoller_event.o hselect.o hchan.o chan.o szqueue.o atomic.o rxilog.o corona_util.o futex.o hookcb.o hook.o corowp.o coro.o
+	ar rcs libcorona.a functrace.o main.o corona.o coronagc.o netpoller_event.o hselect.o hchan.o chan.o szqueue.o cxatomic.o rxilog.o corona_util.o futex.o hookcb.o hook.o corowp.o coro.o
 
 clean:
 	rm -f corona *.o *.su

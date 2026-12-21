@@ -44,7 +44,7 @@ typedef struct hashtable_s HashTable;
 #include "yieldtypes.h"
 #include "iohookcb.h"
 #include "futex.h"
-#include "atomic.h"
+#include "cxatomic.h"
 // #include "rxilog.h"
 #include "corona_util.h"
 #include "szqueue.h"

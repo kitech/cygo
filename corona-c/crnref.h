@@ -1,12 +1,12 @@
 // crnref.h - 通用原子引用计数。
 //
-// 只提供 init/inc/dec，底层走 atomic.h 的封装（seq_cst，语义正确）。
+// 只提供 init/inc/dec，底层走 cxatomic.h 的封装（seq_cst，语义正确）。
 // 暂不接入任何运行时路径，仅供后续 evdata / fiber 生命周期改造使用。
 //
 // 内存序约定（与 Boost/Arc/GLib 一致）：
 //  - inc: fetch_add(relaxed) 即可，新引用只能从已有引用派生；
 //  - dec: fetch_sub(release)，最后一个引用需要 acquire 语义后才能销毁。
-//    atomic.h 封装默认 seq_cst，已强于该要求，无需额外 fence。
+//    cxatomic.h 封装默认 seq_cst，已强于该要求，无需额外 fence。
 //
 // 使用契约：
 //  1. crn_ref_inc() 只能由已持有引用的一方调用（或处于对象属主的临界区）。
@@ -21,7 +21,7 @@
 #include <stdint.h>
 #include <stdlib.h> // abort
 
-#include "atomic.h"
+#include "cxatomic.h"
 
 typedef struct crn_refcnt { uint32_t value; } crn_refcnt;
 
@@ -29,15 +29,15 @@ typedef struct crn_refcnt { uint32_t value; } crn_refcnt;
 #define CRN_REF_CHECK(c) do { if (!(c)) { abort(); } } while (0)
 
 static inline void crn_ref_init(crn_refcnt* r) {
-    atomic_setu32(&r->value, 1u); // 创建者持有第一个引用
+    cxatomic_setu32(&r->value, 1u); // 创建者持有第一个引用
 }
 static inline void crn_ref_inc(crn_refcnt* r) {
-    uint32_t old = atomic_addu32(&r->value, 1u);
+    uint32_t old = cxatomic_addu32(&r->value, 1u);
     CRN_REF_CHECK(old != 0u);        // 禁止从 0 复活
     CRN_REF_CHECK(old != UINT32_MAX); // 防溢出
 }
 static inline bool crn_ref_dec(crn_refcnt* r) {
-    uint32_t old = atomic_subu32(&r->value, 1u);
+    uint32_t old = cxatomic_subu32(&r->value, 1u);
     CRN_REF_CHECK(old != 0u); // 下溢 = double release
     return old == 1u;        // true = 最后一个引用，调用方负责销毁
 }

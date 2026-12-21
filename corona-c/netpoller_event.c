@@ -190,7 +190,7 @@ void evdata_free(evdata* d) {
 // 再释放 evdata。DONE 条目的 evt 已被回调清空，只回收 evdata。
 static void np_ev_free_evdata(void* vd) {
     evdata* d = (evdata*)vd;
-    int st = atomic_getint(&d->np.npstate);
+    int st = cxatomic_getint(&d->np.npstate);
     // DNS 的 event 引用由回调归还（cancel 之后回调仍会运行），这里只处理 I/O/timer。
     if (st == NPREG_DRAINING && d->evtyp != EV_DNS_RESOLV) {
         if (d->evt != nilptr) { event_free(d->evt); d->evt = nilptr; }

@@ -378,13 +378,13 @@ void crn_npreg_undo(fiber* gr, void* d) {
 //       跳过唤醒
 int crn_npreg_claim(void* d) {
     npreg_hdr* h = (npreg_hdr*)d;
-    int old = atomic_getint(&h->npstate);
+    int old = cxatomic_getint(&h->npstate);
     // 已被认领/收尾/接管：只读不写。drain 可能正在释放 d，
     // 旧代码的 exchange 会写坏已归还的 GC 内存。
     if (old & (NPREG_CLAIMED | NPREG_DONE | NPREG_DRAINING)) { return 0; }
     // 只做 REGD(±DYING) -> 同值|CLAIMED 的 CAS，保留 DYING 位。
     // 失败即返回，不再重读可能已释放的内存。
-    if (atomic_casint(&h->npstate, old, old | NPREG_CLAIMED)) {
+    if (cxatomic_casint(&h->npstate, old, old | NPREG_CLAIMED)) {
         if (old & NPREG_DYING) { return 2; }
         return 1;
     }
@@ -394,7 +394,7 @@ int crn_npreg_claim(void* d) {
 // （本 fiber 已销毁时无人再 drain，弃置给 GC）
 void crn_npreg_done(void* d) {
     npreg_hdr* h = (npreg_hdr*)d;
-    atomic_setint(&h->npstate, NPREG_DONE);
+    cxatomic_setint(&h->npstate, NPREG_DONE);
 }
 // machine 线程调用（destroy 兜底 / poll 每轮清理）。返回释放条数。
 // 遍历链表安全：节点只由本线程释放，在途回调只碰状态字不改链。
@@ -405,15 +405,15 @@ int crn_npreg_drain(fiber* gr, void (*free_fn)(void* d)) {
     while (p != nilptr) {
         npreg_hdr* h = (npreg_hdr*)p;
         void* nxt = h->npnext;   // 先取 next：free_fn 会释放节点
-        int st = atomic_getint(&h->npstate);
+        int st = cxatomic_getint(&h->npstate);
         if (st == NPREG_REGD) {
             // 0 -> DRAINING 抢归属：抢到才释放；被并发回调抢走则置 DYING
             // 让其跳过唤醒（回调从不释放 evdata，条目弃置给 GC）
-            if (atomic_casint(&h->npstate, NPREG_REGD, NPREG_DRAINING)) {
+            if (cxatomic_casint(&h->npstate, NPREG_REGD, NPREG_DRAINING)) {
                 if (free_fn != nilptr) { free_fn(p); }
                 n++;
             } else {
-                atomic_orint(&h->npstate, NPREG_DYING);
+                cxatomic_orint(&h->npstate, NPREG_DYING);
             }
         } else if (st == NPREG_DONE) {
             // 回调已收尾（event 已由其释放）：只回收 evdata
@@ -422,7 +422,7 @@ int crn_npreg_drain(fiber* gr, void (*free_fn)(void* d)) {
         } else if (st & NPREG_CLAIMED) {
             // 在途回调：置 DYING 让它跳过唤醒；nphead 引用由本线程归还。
             // 回调仍持有 event 引用，free_fn 此时只许释放链表引用，不能释放对象。
-            atomic_orint(&h->npstate, NPREG_DYING);
+            cxatomic_orint(&h->npstate, NPREG_DYING);
             if (free_fn != nilptr) { free_fn(p); }
             n++;
         }
@@ -441,7 +441,7 @@ int crn_npreg_drain_done(fiber* gr, void (*free_fn)(void* d)) {
         npreg_hdr* h = (npreg_hdr*)*link;
         // acquire 配对回调末尾 crn_npreg_done 的 release：看到 DONE 即表示
         // 回调已 event_free 并拷走全部字段，此后不再触碰 d。
-        int st = atomic_getint(&h->npstate);
+        int st = cxatomic_getint(&h->npstate);
         if (st == NPREG_DONE) {
             void* taken = *link;
             *link = h->npnext;   // 先摘链再释放
@@ -463,17 +463,17 @@ int crn_npreg_take(fiber* gr, void** arr, int cap) {
     while (*link != nilptr) {
         npreg_hdr* h = (npreg_hdr*)*link;
         if (n >= cap) { break; }
-        int st = atomic_getint(&h->npstate);
+        int st = cxatomic_getint(&h->npstate);
         if (st == NPREG_REGD) {
-            if (atomic_casint(&h->npstate, NPREG_REGD, NPREG_DRAINING)) {
+            if (cxatomic_casint(&h->npstate, NPREG_REGD, NPREG_DRAINING)) {
                 void* taken = *link;
                 *link = h->npnext;   // 摘除
                 arr[n++] = taken;
                 continue;
             }
-            atomic_orint(&h->npstate, NPREG_DYING);
+            cxatomic_orint(&h->npstate, NPREG_DYING);
         } else if (st & NPREG_CLAIMED) {
-            atomic_orint(&h->npstate, NPREG_DYING);
+            cxatomic_orint(&h->npstate, NPREG_DYING);
         } else if (st == NPREG_DONE) {
             if (n >= cap) { break; }
             // 回调已收尾：obj 已由唤醒路径释放，令牌本体摘除弃置（GC）
@@ -494,7 +494,7 @@ int crn_npreg_take_done(fiber* gr, void** arr, int cap) {
     while (*link != nilptr) {
         if (n >= cap) { break; }
         npreg_hdr* h = (npreg_hdr*)*link;
-        int st = atomic_getint(&h->npstate);
+        int st = cxatomic_getint(&h->npstate);
         if (st == NPREG_DONE) {
             void* taken = *link;
             *link = h->npnext;

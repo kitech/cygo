@@ -102,7 +102,7 @@ int crn_mutex_lock(crn_mutex *mutex)
     // check+enqueue under qmu: otherwise unlock can clear the holder and poll
     // the (still empty) waitq in the window before we enqueue -> lost wakeup
     pthread_mutex_lock(&mutex->qmu);
-    bool bv = atomic_casptr((void**)&mutex->holder, nilptr, mygr);
+    bool bv = cxatomic_casptr((void**)&mutex->holder, nilptr, mygr);
     if (!bv) {
         int rv = crnqueue_enqueue(mutex->waitq, mygr);
         assert(rv == CC_OK);
@@ -142,14 +142,14 @@ int crn_mutex_unlock(crn_mutex *mutex)
     void* wtgr = nilptr;
     fiber* wgr = nilptr;
     pthread_mutex_lock(&mutex->qmu);
-    atomic_setptr((void**)&mutex->holder, nilptr);
+    cxatomic_setptr((void**)&mutex->holder, nilptr);
     int rv2 = crnqueue_poll(mutex->waitq, &wtgr);
     if (wtgr != nilptr) {
         // handoff 预约必须在 qmu 内发布：放到 qmu 释放之后就留下窗口，
         // 第三个 fiber 会把 holder 从 nil CAS 成自己、抢走真实锁，随后被
         // 唤醒的 waiter 在 pthread_mutex_lock 上堵死整个 worker 线程（t07）。
         wgr = (fiber*)wtgr;
-        atomic_setptr((void**)&mutex->holder, wgr);
+        cxatomic_setptr((void**)&mutex->holder, wgr);
     }
     pthread_mutex_unlock(&mutex->qmu);
     // empty queue is normal: nobody waiting

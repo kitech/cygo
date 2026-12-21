@@ -32,7 +32,7 @@
 #include "iohook.h"
 #endif
 #include "rxilog.h"
-#include "atomic.h"
+#include "cxatomic.h"
 #include <gc/gc.h>
 
 /////////// fault mask
@@ -339,20 +339,20 @@ crn_logunlock() {
 }
 void __attribute__((no_instrument_function))
 crn_loglock_rxilog(void* d, int islock) {
-    assert(atomic_getint(&crn_loglk_inited));
+    assert(cxatomic_getint(&crn_loglk_inited));
     // maybe deadlock for other thread suspended
     uintptr_t tid = (uintptr_t)crn_gettid();
     if (islock) {
-        atomic_setuptr(&crn_loglk_tid, tid);
+        cxatomic_setuptr(&crn_loglk_tid, tid);
         pmutex_lock(&crn_loglk);
     }else{
         pmutex_unlock(&crn_loglk);
-        atomic_setuptr(&crn_loglk_tid, 0);
+        cxatomic_setuptr(&crn_loglk_tid, 0);
     }
 }
 
 void log_set_mutex() {
-    if (atomic_casint(&crn_loglk_inited, 0, 1)) {
+    if (cxatomic_casint(&crn_loglk_inited, 0, 1)) {
         pmutex_init(&crn_loglk, NULL);
     }
     log_set_lock(crn_loglock_rxilog);
