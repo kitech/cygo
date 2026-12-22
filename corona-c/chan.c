@@ -252,12 +252,18 @@ int chan_recv(chan_t* chan, void** data)
 static int buffered_chan_send(chan_t* chan, void* data)
 {
     pmutex_lock(&chan->m_mu);
-    while (chan->queue->size == chan->queue->capacity)
+    while (!chan->closed && chan->queue->size == chan->queue->capacity)
     {
         // Block until something is removed.
         chan->w_waiting++;
         pcond_wait(&chan->w_cond, &chan->m_mu);
         chan->w_waiting--;
+    }
+    if (chan->closed)
+    {
+        pmutex_unlock(&chan->m_mu);
+        errno = EPIPE;
+        return -1;
     }
 
     int success = szqueue_add(chan->queue, data);
@@ -330,6 +336,14 @@ static int unbuffered_chan_send(chan_t* chan, void* data)
 
     // Block until reader consumed chan->data.
     pcond_wait(&chan->w_cond, &chan->m_mu);
+
+    if (chan->closed)
+    {
+        pmutex_unlock(&chan->m_mu);
+        pmutex_unlock(&chan->w_mu);
+        errno = EPIPE;
+        return -1;
+    }
 
     pmutex_unlock(&chan->m_mu);
     pmutex_unlock(&chan->w_mu);
@@ -404,6 +418,10 @@ int chan_select(chan_t* recv_chans[], int recv_count, void** recv_out,
     chan_t* send_chans[], int send_count, void* send_msgs[])
 {
     // TODO: Add support for blocking selects.
+    if (recv_count + send_count <= 0)
+    {
+        return -1;
+    }
 
     select_op_t candidates[recv_count + send_count];
     int count = 0;
