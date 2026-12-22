@@ -32,6 +32,11 @@ uint64_t cxatomic_addu64(uint64_t* v, uint64_t delta) {
     cxatomic_byptr(uint64_t, vp, v);
     return atomic_fetch_add(vp, delta);
 }
+
+uint64_t cxatomic_subu64(uint64_t* v, uint64_t delta) {
+    cxatomic_byptr(uint64_t, vp, v);
+    return atomic_fetch_sub(vp, delta);
+}
 int64_t cxatomic_addi64(int64_t* v, int64_t delta) {
     cxatomic_byptr(int64_t, vp, v);
     return atomic_fetch_add(vp, delta);

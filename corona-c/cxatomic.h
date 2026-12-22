@@ -12,6 +12,7 @@ uint32_t cxatomic_addu32(uint32_t* v, uint32_t delta);
 uint32_t cxatomic_subu32(uint32_t* v, uint32_t delta);
 int32_t cxatomic_addi32(int32_t* v, int32_t delta) ;
 uint64_t cxatomic_addu64(uint64_t* v, uint64_t delta);
+uint64_t cxatomic_subu64(uint64_t* v, uint64_t delta);
 int64_t cxatomic_addi64(int64_t* v, int64_t delta) ;
 
 bool cxatomic_notbool(bool* v) ;
