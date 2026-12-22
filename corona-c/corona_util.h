@@ -2,6 +2,7 @@
 #define _NORO_UTIL_H_
 
 #include <assert.h>
+#include <stdint.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -117,6 +118,8 @@ static int thread_getstack(pthread_t pth, void** stk, size_t* size) {
 int crn_stack_fill_check(void* ptr, size_t len);
 int crn_stack_fill_chunk(void* ptr, size_t len);
 int crn_is_ptr_onstack(void* ptr, void* stkbtm, size_t stksz, int out);
+// 以 64 位字填充 nwords 个单元（内核 memset64 语义）；dst 需 8 字节对齐。
+void* crn_memset64(void* dst, uint64_t val, size_t nwords);
 
 #define crn_assert(c) do { if (!(c)) { \
     fprintf(stderr, "ASSERT %s:%d: %s\n", __FILE__, __LINE__, #c); \

@@ -200,6 +200,14 @@ int crn_stack_fill_chunk(void* ptr, size_t len) {
     assert(rv==0);
     return 0;
 }
+// 内核 memset64 语义：按 uint64_t 单元填充 nwords 个值。
+void* crn_memset64(void* dst, uint64_t val, size_t nwords) {
+    uint64_t* p = (uint64_t*)dst;
+    while (nwords--) {
+        *p++ = val;
+    }
+    return dst;
+}
 
 int crn_is_ptr_onstack(void* ptr, void* stkbtm, size_t stksz, int out) {
     int rv = 0;

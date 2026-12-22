@@ -149,12 +149,12 @@ void crn_gc_free(void* ptr) {
 		// GC_DEBUG 下 GC_base() 返回调试头而非用户指针，base==ptr 不成立；
 		// 交给 GC_debug_free 自己校验（重复释放/非法指针会报）。
 		if (GC_is_heap_ptr(ptr)) { 
-			memset(ptr, 0xDA, GC_size(ptr)); // 毒化后归还：悬空引用读到 0xDADADADA…
+			crn_memset64(ptr, 0xDEADBEEFDEADBEEFULL, GC_size(ptr) / sizeof(uint64_t)); // 毒化后归还：悬空引用读到 0xDEADBEEFDEADBEEF…
 			GC_FREE(ptr); }
 		else { free(ptr); crn_assert(0); }
 #else
 		if (GC_is_heap_ptr(ptr) && GC_base(ptr)==ptr) {
-			memset(ptr, 0xDA, GC_size(ptr)); // 毒化后归还：悬空引用读到 0xDADADADA…
+			crn_memset64(ptr, 0xDEADBEEFDEADBEEFULL, GC_size(ptr) / sizeof(uint64_t)); // 毒化后归还：悬空引用读到 0xDEADBEEFDEADBEEF…
 			GC_FREE(ptr);
 		}
 		else { free(ptr); crn_assert(0); }
@@ -166,12 +166,12 @@ void crn_gc_free_uncollectable(void* ptr) {
     crn_pre_gclock(__func__);
 #ifdef GC_DEBUG
 	if (GC_is_heap_ptr(ptr)) { 
-		memset(ptr, 0xDA, GC_size(ptr)); // 毒化后归还：悬空引用读到 0xDADADADA…
+		crn_memset64(ptr, 0xDEADBEEFDEADBEEFULL, GC_size(ptr) / sizeof(uint64_t)); // 毒化后归还：悬空引用读到 0xDEADBEEFDEADBEEF…
 		GC_FREE(ptr); }
 	else { free(ptr); crn_assert(0); }
 #else
 	if (GC_is_heap_ptr(ptr) && GC_base(ptr)==ptr) {
-		memset(ptr, 0xDA, GC_size(ptr)); // 毒化后归还：悬空引用读到 0xDADADADA…
+		crn_memset64(ptr, 0xDEADBEEFDEADBEEFULL, GC_size(ptr) / sizeof(uint64_t)); // 毒化后归还：悬空引用读到 0xDEADBEEFDEADBEEF…
 		GC_FREE(ptr); }
 	else { free(ptr); crn_assert(0); }
 #endif
