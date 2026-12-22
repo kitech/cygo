@@ -12,3 +12,4 @@ git -C fishhook checkout --detach aadc161
 git clone --depth 1 https://gh-proxy.com/https://github.com/urcu/userspace-rcu.git userspace-rcu
 git -C userspace-rcu fetch --depth 1 origin refs/tags/v0.15.7:refs/tags/v0.15.7
 git -C userspace-rcu checkout --detach v0.15.7
+# ./configure --prefix="$PWD/build" --disable-shared --enable-static --disable-doc CFLAGS="-fPIC -O2"

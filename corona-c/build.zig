@@ -462,7 +462,7 @@ fn addCrnSources(
     c.root_module.addIncludePath(b.path("../3rdparty/cltc/src"));
     c.root_module.addIncludePath(b.path("../3rdparty/cltc/src/include"));
     c.root_module.addIncludePath(b.path("../3rdparty"));
-    c.root_module.addIncludePath(b.path("../3rdparty/userspace-rcu/build/inst/include"));
+    c.root_module.addIncludePath(b.path("../3rdparty/userspace-rcu/build/include"));
 }
 
 fn linkRuntimeLibs(b: *std.Build, c: *std.Build.Step.Compile, want_execinfo: bool) void {
@@ -471,7 +471,7 @@ fn linkRuntimeLibs(b: *std.Build, c: *std.Build.Step.Compile, want_execinfo: boo
     }
     // 3rdparty/userspace-rcu v0.15.7（POSIX 哈希表后端）
     for ([_][]const u8{ "liburcu-qsbr.a", "liburcu-cds.a", "liburcu-common.a" }) |f| {
-        c.root_module.addObjectFile(b.path(b.fmt("../3rdparty/userspace-rcu/build/inst/lib/{s}", .{f})));
+        c.root_module.addObjectFile(b.path(b.fmt("../3rdparty/userspace-rcu/build/lib/{s}", .{f})));
     }
     // bionic/musl: backtrace()/backtrace_symbols_fd() live in libexecinfo,
     // not libc (see the __has_include guard in src/cxrtbase.c and main2.c).

@@ -8,11 +8,11 @@
 # TODO ucontex hard depcreated on macos
 MAC_CFLAGS=-D_XOPEN_SOURCE=600 # macos: explicit level for ucontext_t
 LNX_CFLAGS=-fstack-usage
-CFLAGS=-g -O0 -std=c11 -D_GNU_SOURCE -DNRDEBUG -DCORO_STACKALLOC -DCORO_UCONTEXT -DHAVE_UCONTEXT_H -DHAVE_SETJMP_H -DHAVE_SIGALTSTACK -I. -I../3rdparty/cltc -I../3rdparty/cltc/src -I../3rdparty/userspace-rcu/build/inst/include -DGC_THREADS ${MAC_CFLAGS} # -finstrument-functions
+CFLAGS=-g -O0 -std=c11 -D_GNU_SOURCE -DNRDEBUG -DCORO_STACKALLOC -DCORO_UCONTEXT -DHAVE_UCONTEXT_H -DHAVE_SETJMP_H -DHAVE_SIGALTSTACK -I. -I../3rdparty/cltc -I../3rdparty/cltc/src -I../3rdparty/userspace-rcu/build/include -DGC_THREADS ${MAC_CFLAGS} # -finstrument-functions
 
 # -I../bdwgc/include
 # -L ../bdwgc/.libs
-LDFLAGS=-levent -levent_pthreads -lgc -lpthread -ldl -Wl,--export-dynamic -L../3rdparty/userspace-rcu/build/inst/lib -lurcu-qsbr -lurcu-cds -lurcu-common
+LDFLAGS=-levent -levent_pthreads -lgc -lpthread -ldl -Wl,--export-dynamic -L../3rdparty/userspace-rcu/build/lib -lurcu-qsbr -lurcu-cds -lurcu-common
 
 dotos:
 	gcc ${CFLAGS} -o coro.o -c ./coro.c
