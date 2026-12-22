@@ -8,11 +8,11 @@
 # TODO ucontex hard depcreated on macos
 MAC_CFLAGS=-D_XOPEN_SOURCE=600 # macos: explicit level for ucontext_t
 LNX_CFLAGS=-fstack-usage
-CFLAGS=-g -O0 -std=c11 -D_GNU_SOURCE -DNRDEBUG -DCORO_STACKALLOC -DCORO_UCONTEXT -DHAVE_UCONTEXT_H -DHAVE_SETJMP_H -DHAVE_SIGALTSTACK -I. -I../3rdparty/cltc/src -DGC_THREADS ${MAC_CFLAGS} # -finstrument-functions
+CFLAGS=-g -O0 -std=c11 -D_GNU_SOURCE -DNRDEBUG -DCORO_STACKALLOC -DCORO_UCONTEXT -DHAVE_UCONTEXT_H -DHAVE_SETJMP_H -DHAVE_SIGALTSTACK -I. -I../3rdparty/cltc -I../3rdparty/cltc/src -I../3rdparty/userspace-rcu/build/inst/include -DGC_THREADS ${MAC_CFLAGS} # -finstrument-functions
 
 # -I../bdwgc/include
 # -L ../bdwgc/.libs
-LDFLAGS=-levent -levent_pthreads -lgc -lpthread -ldl -Wl,--export-dynamic
+LDFLAGS=-levent -levent_pthreads -lgc -lpthread -ldl -Wl,--export-dynamic -L../3rdparty/userspace-rcu/build/inst/lib -lurcu-qsbr -lurcu-cds -lurcu-common
 
 dotos:
 	gcc ${CFLAGS} -o coro.o -c ./coro.c
@@ -23,6 +23,7 @@ dotos:
 	gcc ${CFLAGS} -o corona_util.o -c corona_util.c
 	gcc ${CFLAGS} -o rxilog.o -c rxilog.c
 	gcc ${CFLAGS} -o cxatomic.o -c cxatomic.c
+	gcc ${CFLAGS} -o cxlfhash_rculf.o -c cxlfhash_rculf.c
 	gcc ${CFLAGS} -o szqueue.o -c szqueue.c
 	gcc ${CFLAGS} -o chan.o -c chan.c
 	gcc ${CFLAGS} -o hchan.o -c hchan.c
@@ -36,10 +37,10 @@ dotos:
 	gcc ${CFLAGS} -o functrace.o -c functrace.c
 
 all: dotos
-	gcc -o corona functrace.o main.o corona.o coronagc.o netpoller_event.o hselect.o hchan.o chan.o szqueue.o cxatomic.o rxilog.o corona_util.o futex.o hookcb.o hook.o corowp.o coro.o ${LDFLAGS}
+	gcc -o corona functrace.o main.o corona.o coronagc.o netpoller_event.o hselect.o hchan.o chan.o szqueue.o cxatomic.o cxlfhash_rculf.o rxilog.o corona_util.o futex.o hookcb.o hook.o corowp.o coro.o ${LDFLAGS}
 
 lcrn: dotos
-	ar rcs libcorona.a functrace.o main.o corona.o coronagc.o netpoller_event.o hselect.o hchan.o chan.o szqueue.o cxatomic.o rxilog.o corona_util.o futex.o hookcb.o hook.o corowp.o coro.o
+	ar rcs libcorona.a functrace.o main.o corona.o coronagc.o netpoller_event.o hselect.o hchan.o chan.o szqueue.o cxatomic.o cxlfhash_rculf.o rxilog.o corona_util.o futex.o hookcb.o hook.o corowp.o coro.o
 
 clean:
 	rm -f corona *.o *.su

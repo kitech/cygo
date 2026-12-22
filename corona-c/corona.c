@@ -1,5 +1,6 @@
 
 #include "cxatomic.h"
+#include "cxlfhash.h"
 #include "corona_util.h"
 #include "coronagc.h"
 #include "futex.h"
@@ -80,7 +81,7 @@ typedef struct yieldinfo {
 typedef struct machine {
     int id; // mcid
     crnqueue* ngrs; // fiber*  新任务，未分配栈
-    crnmap* grs;  // # grid => fiber*
+    cxlfhash* grs;  // # grid => fiber*
     fiber* curgr;   // 当前在执行的, 这好像得用栈结构吗？(应该不需要，fibers之间是并列关系)
     // 需要执行的队列，runnable状态的。在新fiber，恢复fiber时加到该队列
     crnunique* runq; // grid
@@ -1038,7 +1039,7 @@ machine* crn_machine_new(int id) {
     mc->id = id;
     pmutex_init(&mc->pkmu, nilptr);
     pcond_init(&mc->pkcd, nilptr);
-    mc->grs = crnmap_new_uintptr();
+    mc->grs = cxlfhash_new(16384); // 固定容量；不自动扩容（与停世界冲突）
     mc->ngrs = crnqueue_new();
     crn_set_finalizer(mc->ngrs, queue_finalizer);
     mc->runq = crnunique_new();
@@ -1112,8 +1113,7 @@ void crn_machine_gradd(machine* mc, fiber* gr) {
     // 先设 mcid 再入表：crn_get_fibers() 持表锁快照时不会看到 mcid 仍为 0
     // 的“已加入 machine 但尚未归属”的窗口。
     gr->mcid = mc->id;
-    int rv = crnmap_add(mc->grs, (uintptr_t)(gr->id), gr);
-    assert(rv == CC_OK);
+    cxlfhash_add(mc->grs, (uint64_t)gr->id, gr);
 }
 void crn_machine_grtorunq(machine* mc, int id) {
     int rv = crnunique_enqueue(mc->runq, (void*)(uintptr_t)id);
@@ -1121,16 +1121,11 @@ void crn_machine_grtorunq(machine* mc, int id) {
 }
 fiber* __attribute__((no_instrument_function))
 crn_machine_grget(machine* mc, int id) {
-    fiber* gr = 0;
-    int rv = crnmap_get(mc->grs, (uintptr_t)id, (void**)&gr);
-    if (rv != CC_OK && rv != CC_ERR_KEY_NOT_FOUND) linfo("rv=%d\n", rv);
-    assert(rv == CC_OK || rv == CC_ERR_KEY_NOT_FOUND);
+    fiber* gr = (fiber*)cxlfhash_get(mc->grs, (uint64_t)id);
     return gr;
 }
 fiber* crn_machine_grdel(machine* mc, int id) {
-    fiber* gr = 0;
-    int rv = crnmap_remove(mc->grs, (uintptr_t)id, (void**)&gr);
-    assert(rv == CC_OK);
+    fiber* gr = (fiber*)cxlfhash_remove(mc->grs, (uint64_t)id);
     // assert(gr != 0);
     return gr;
 }
@@ -1149,7 +1144,7 @@ void crn_machine_grfree(machine* mc, int id) {
 // for mc->id == 1
 fiber* crn_machine_grtake(machine* mc) {
     assert(mc->id == 1);
-    fiber* gr = crnmap_takeone(mc->grs);
+    fiber* gr = (fiber*)cxlfhash_take(mc->grs);
     return gr;
 }
 void crn_machine_signal(machine* mc) {
@@ -1487,6 +1482,7 @@ void* crn_procer_netpoller(void*arg) {
     machine* mc = (machine*)arg;
     mc->tid = (int)crn_gettid();
     gcurmcobj = mc;
+    cxlfhash_thread_init();
     struct GC_stack_base stksb = {};
     GC_get_stack_base(&stksb);
 #if defined(_WIN32)
@@ -1512,6 +1508,7 @@ static void* crn_procer1(void*arg) {
     machine* mc = (machine*)arg;
     mc->tid = (int)crn_gettid();
     gcurmcobj = mc;
+    cxlfhash_thread_init();
     struct GC_stack_base stksb = {};
     GC_get_stack_base(&stksb);
 #if defined(_WIN32)
@@ -1532,8 +1529,9 @@ static void* crn_procer1(void*arg) {
     for (;;) {
         int64_t wake_epoch = cxatomic_geti64(&mc->wake_epoch);
         int newgn = crnqueue_size(mc->ngrs);
-        int oldgn = crnmap_size(mc->grs);
+        int oldgn = (int)cxlfhash_size(mc->grs);
         if (newgn == 0 && oldgn == 0) {
+            cxlfhash_quiescent(); // 即将长等待：向 RCU 报告静默
             pmutex_lock(&mc->pkmu);
             mc->parking = true;
             // 丢唤醒防护：只比较快照，不在 pkmu 下调用取队列锁的函数
@@ -1563,7 +1561,7 @@ static void* crn_procer1(void*arg) {
             // dumphtkeys(gnr__->mchs);
             checkhtkeys(gnr__->mchs);
 	}
-        oldgn = crnmap_size(mc->grs);
+        oldgn = (int)cxlfhash_size(mc->grs);
         if (oldgn == 0) continue;
 
         // TODO 应该放到schedule中
@@ -1576,10 +1574,10 @@ static void* crn_procer1(void*arg) {
         int arr2sz = array_size(mcids);
         bool no_target = false;
         for (;;) {
-	    if (crnmap_size(mc->grs) == 0) { break; }
+	    if ((int)cxlfhash_size(mc->grs) == 0) { break; }
             fiber* gr = crn_machine_grtake(mc);
             if (gr == nilptr) {
-                linfo("why nil %d %d mcid=%d\n", crnmap_size(mc->grs), arr2sz, mc->id);
+                linfo("why nil %d %d mcid=%d\n", (int)cxlfhash_size(mc->grs), arr2sz, mc->id);
                 break;
             }
 
@@ -1630,7 +1628,7 @@ static void* crn_procer1(void*arg) {
                 if (s_last_nomc_s == 0 || now_s - s_last_nomc_s >= 3) {
                     s_last_nomc_s = now_s;
                     lwarn("no enough mc? grid=%d pending=%d keys=[%s]\n",
-                          gr->id, crnmap_size(mc->grs), crn_array_tostr_int(mcids));
+                          gr->id, (int)cxlfhash_size(mc->grs), crn_array_tostr_int(mcids));
                 }
                 // try select random one?
                 // 暂时先放回全局队列中吧
@@ -1640,7 +1638,7 @@ static void* crn_procer1(void*arg) {
             }
 
 	    newgn = crnqueue_size(mc->ngrs);
-	    oldgn = crnmap_size(mc->grs);
+	    oldgn = (int)cxlfhash_size(mc->grs);
             if (mct != nilptr) {
                 crn_machine_gradd(mct, gr);
                 crn_machine_grtorunq(mct, gr->id);
@@ -1825,6 +1823,7 @@ static void* crn_procerx(void*arg) {
     machine* mc = (machine*)arg;
     mc->tid = (int)crn_gettid();
     gcurmcobj = mc;
+    cxlfhash_thread_init();
     GC_get_stack_base(&mc->stksb);
 #if defined(_WIN32)
     /* 同上，用 mc->stksb */
@@ -1883,6 +1882,7 @@ static void* crn_procerx(void*arg) {
             }
             // linfo("no task, parking... %d by %d\n", mc->id, stopworld);
 
+            cxlfhash_quiescent(); // 即将长等待：向 RCU 报告静默
             int rv = cxatomic_casint(&mc->parking, false, true);
             assert(rv == true);
             rv = pmutex_lock(&mc->pkmu);
@@ -2145,6 +2145,54 @@ static pthread_t g_main_pthread;
 static int g_main_pthread_valid = 0;
 #endif
 
+typedef struct crn_scanctx {
+    machine* mc;
+} crn_scanctx;
+
+static int crn_gc_push_fiber_cb(uint64_t key, void* val, void* arg) {
+    (void)key;
+    crn_scanctx* ctx = (crn_scanctx*)arg;
+    machine* mc = ctx->mc;
+    fiber* gr = (fiber*)val;
+    // GC 信号走 altstack 后，BDWGC 对停在 altstack 的线程只扫
+    // altstack；这里显式 push 每个 fiber 的真实栈（含 curgr）。
+    // stop-world 已生效，shrink 在本函数 push 之后做，安全。
+    // GC thread reads a fiber-side written field: use atomic read
+    // to avoid the (benign) data race UB; read once and reuse
+    int used = cxatomic_getint((int*)&gr->used_stksz);
+    // shrink 会把 committed 调小；used_stksz 可能仍是 shrink 前的
+    // 较大值。扫描起点不能低于当前 guard，否则 GC_push_all_eager
+    // 会读到 PROT_NONE 的 guard/reserve。
+    size_t committed = (gr->stksz > gr->guard_off + gr->guardsize)
+                     ? gr->stksz - gr->guard_off - gr->guardsize : 0;
+    if (gr == mc->curgr) {
+        if (mc->id == gcurmcid__) return 0; // self 由默认扫描覆盖
+        used = (int)committed;              // 运行中 fiber 扫满保留区
+    }
+    if (used <= 0) used = (int)committed;
+    if (used > (int)committed) used = (int)committed;
+    if (used <= 0) return 0;
+    if (used > (int)gr->stack.ssze) used = (int)gr->stack.ssze;
+
+    void* stkbtm = gr->mystksb.mem_base;
+    void* stktop = (void*)((uintptr_t)stkbtm - used);
+
+    // GC_remove_roots(gr->stack.sptr, gr->stack.sptr + 1);
+    // GC_add_roots(gr->stack.sptr, ((void*)((uintptr_t)gr->stack.sptr) + 130000));
+    GC_push_all_eager(stktop, stkbtm);
+#ifdef CORO_LIBCO89
+    // libco 把寄存器上下文保存在栈底 handle 页，[top-used, top) 覆盖不到；
+    // 必须把它也作为根，否则寄存器里唯一的指针会被提前回收。
+    GC_push_all_eager(gr->stkptr, (char*)gr->stkptr + gr->guardsize);
+#endif
+    // GC_push_all_eager(stktop, stkbtm); // enable after setbottom works
+    if (gr != mc->curgr) {
+        int cur = cxatomic_getint((int*)&gr->stack_cur_used_size);
+        if (cur > 0) crn_stack_try_shrink(gr, cur);
+    }
+    return 0;
+}
+
 // FIXME 导致过早回收？？？
 // this callback function run on stoped world
 // dont alloc memory on heap in this function, or maybe hang for malloc related deadlock
@@ -2183,8 +2231,6 @@ void crn_gc_push_other_roots1(void) {
     // if (gcurmcid__ != 0) return;
 
     // linfo2("tid=%d mcid=%d\n", crn_gettid(), gcurmcid__);
-    int grcnt = 0;
-    int executing_cnt = 0;
     extern HashTable* crnmap_getraw(crnmap* table);
     for (int i = 1; i <= 5; i++ ) {
         machine* mc = crn_machine_get_nolk(i); // nolk is safe for this func called from gclock section
@@ -2204,61 +2250,8 @@ void crn_gc_push_other_roots1(void) {
             }
         }
         if (mc->grs == 0) continue;
-        HashTable* htobj = crnmap_getraw(mc->grs);
-        HashTableIter htiter;
-        hashtable_iter_init(&htiter, htobj);
-        TableEntry *entry = nilptr;
-        while (hashtable_iter_next(&htiter, &entry) != CC_ITER_END) {
-            fiber* gr = entry->value;
-            // GC 信号走 altstack 后，BDWGC 对停在 altstack 的线程只扫
-            // altstack；这里显式 push 每个 fiber 的真实栈（含 curgr）。
-            // stop-world 已生效，shrink 在本函数 push 之后做，安全。
-            // GC thread reads a fiber-side written field: use atomic read
-            // to avoid the (benign) data race UB; read once and reuse
-            int grstate = cxatomic_getint((int*)&gr->state);
-            executing_cnt += grstate == executing ? 1 : 0;
-
-            int used = cxatomic_getint((int*)&gr->used_stksz);
-            // shrink 会把 committed 调小；used_stksz 可能仍是 shrink 前的
-            // 较大值。扫描起点不能低于当前 guard，否则 GC_push_all_eager
-            // 会读到 PROT_NONE 的 guard/reserve。
-            size_t committed = (gr->stksz > gr->guard_off + gr->guardsize)
-                             ? gr->stksz - gr->guard_off - gr->guardsize : 0;
-            if (gr == mc->curgr) {
-                if (mc->id == gcurmcid__) continue; // self 由默认扫描覆盖
-                used = (int)committed;              // 运行中 fiber 扫满保留区
-            }
-            if (used <= 0) used = (int)committed;
-            if (used > (int)committed) used = (int)committed;
-            if (used <= 0) continue;
-            if (used > (int)gr->stack.ssze) used = (int)gr->stack.ssze;
-
-            void* stkbtm = gr->mystksb.mem_base;
-            void* stktop = (void*)((uintptr_t)stkbtm - used);
-            ssize_t stksz = (ssize_t)stkbtm - (ssize_t)stktop;
-
-            // linfo2("i/j=%d/%d id=%d state=%d(%s) pkrs=%d(%s) gr=%p\n",
-            //       i, j, gr->id, (int)gr->state, grstate2str(gr->state),
-            //       gr->pkreason, yield_type_name(gr->pkreason), gr);
-            // linfo2("stkinfo top=%p btm=%p szo=%ld szr=%ld\n", stktop, stkbtm, gr->stack.ssze, stksz);
-            // GC_remove_roots(gr->stack.sptr, gr->stack.sptr + 1);
-            // GC_add_roots(gr->stack.sptr, ((void*)((uintptr_t)gr->stack.sptr) + 130000));
-            GC_push_all_eager(stktop, stkbtm);
-#ifdef CORO_LIBCO89
-            // libco 把寄存器上下文保存在栈底 handle 页，[top-used, top) 覆盖不到；
-            // 必须把它也作为根，否则寄存器里唯一的指针会被提前回收。
-            GC_push_all_eager(gr->stkptr, (char*)gr->stkptr + gr->guardsize);
-#endif
-            // GC_push_all_eager(stktop, stkbtm); // enable after setbottom works
-            // stop-world 下该 fiber 已停、栈稳定，可以安全 shrink。
-            // 但运行中的 curgr（被 suspend 停在递归中途）stack_cur_used_size
-            // 仍是上次 yield 的过期值，按它缩会把活跃栈帧 madvise 清零
-            // （canary 被破坏）；只有已 park 的 fiber 用量才准确。
-            if (gr != mc->curgr) {
-                int cur = cxatomic_getint((int*)&gr->stack_cur_used_size);
-                if (cur > 0) crn_stack_try_shrink(gr, cur);
-            }
-        }
+        crn_scanctx scctx = { mc };
+        cxlfhash_foreach(mc->grs, crn_gc_push_fiber_cb, &scctx);
     }
     // linfo2("tid=%d mchs=%d grs=%d runcnt=%d\n", crn_gettid(), 3, grcnt, executing_cnt);
 }
@@ -2783,6 +2776,24 @@ void crn_post_gclock_proc(const char* funcname) {
 
 }
 
+typedef struct crn_dumpctx {
+    int mcid;
+    struct timeval nowt;
+    int grcnt;
+} crn_dumpctx;
+
+static int crn_dump_fiber_cb(uint64_t key, void* val, void* arg) {
+    (void)key;
+    crn_dumpctx* c = (crn_dumpctx*)arg;
+    fiber* gr = (fiber*)val;
+    c->grcnt ++;
+    linfo2("mc/gr=%d/%d state=%d(%s) pkreason=%d(%s) pktime=%d hclock=%d\n",
+           c->mcid, gr->id, gr->state, grstate2str(gr->state), gr->pkreason,
+           yield_type_name(gr->pkreason), c->nowt.tv_sec-gr->pktime.tv_sec,
+           gr->hclock == nilptr ? 0 : 1);
+    return 0;
+}
+
 void crn_dump_fibers() {
     linfo2("dumping %d\n", 0);
     extern HashTable* crnmap_getraw(crnmap* table);
@@ -2797,19 +2808,9 @@ void crn_dump_fibers() {
             break;
         }
 
-        HashTable* ht = crnmap_getraw(mc->grs);
-
-        TableEntry* entry;
-        HashTableIter hashtable_iter_53d46d2a04458e7b;
-        hashtable_iter_init(&hashtable_iter_53d46d2a04458e7b, ht);
-        while (hashtable_iter_next(&hashtable_iter_53d46d2a04458e7b, &entry) != CC_ITER_END) {
-            grcnt ++;
-            fiber* gr = entry->value;
-            linfo2("mc/gr=%d/%d state=%d(%s) pkreason=%d(%s) pktime=%d hclock=%d\n",
-                   i, gr->id, gr->state, grstate2str(gr->state), gr->pkreason,
-                   yield_type_name(gr->pkreason), nowt.tv_sec-gr->pktime.tv_sec,
-                   gr->hclock == nilptr ? 0 : 1);
-        }
+        crn_dumpctx dctx = { i, nowt, 0 };
+        cxlfhash_foreach(mc->grs, crn_dump_fiber_cb, &dctx);
+        grcnt += dctx.grcnt;
         linfo2("mc=%d pk=%d runq=%d\n", i, mc->parking, crnunique_size(mc->runq));
     }
     linfo2("grcnt=%d\n", grcnt);
@@ -2915,6 +2916,7 @@ void crn_init_intern() {
     crn_gc_signals_onstack();
 #endif
     netpoller_use_threads();
+    cxlfhash_thread_init(); // 主线程参与 RCU 读侧
 }
 
 corona* crn_new() {
@@ -2960,7 +2962,7 @@ typedef struct crn_stats_snap {
     int maxstk;
 } crn_stats_snap;
 
-static int crn_stats_snap_cb(uintptr_t key, void* val, void* arg) {
+static int crn_stats_snap_cb(uint64_t key, void* val, void* arg) {
     (void)key;
     fiber* gr = (fiber*)val;
     crn_stats_snap* s = (crn_stats_snap*)arg;
@@ -2987,7 +2989,7 @@ void crn_get_stats(crn_inner_stats* st) {
         int rv = crnmap_get(nr->mchs, (uintptr_t)i, (void**)&mc);
         assert(rv == CC_OK || rv == CC_ERR_KEY_NOT_FOUND || rv == CC_ERR_OUT_OF_RANGE);
         int fibnum1 = crnqueue_size(mc->ngrs);
-        int fibnum2 = crnmap_size(mc->grs);
+        int fibnum2 = (int)cxlfhash_size(mc->grs);
         st->fiber_totcnt += fibnum1 + fibnum2;
         if (mc->parking == 0) st->mch_actcnt += 1;
         // linfo("fn1=%d, fn2=%d mc=%d stsz=%d\n", fibnum1, fibnum2, i, sizeof(crn_inner_stats));
@@ -3002,7 +3004,7 @@ void crn_get_stats(crn_inner_stats* st) {
         crn_stats_snap ss = {0};
         int ok = 0;
         for (int retry = 0; retry < 3; retry++) {
-            if (crnmap_foreach(mc->grs, crn_stats_snap_cb, &ss)) {
+            if (cxlfhash_foreach(mc->grs, crn_stats_snap_cb, &ss) == 0) {
                 ok = 1;
                 break;
             }
@@ -3024,7 +3026,7 @@ typedef struct crn_fiber_snap {
     int n;
 } crn_fiber_snap;
 
-static int crn_fiber_snap_cb(uintptr_t key, void* val, void* arg) {
+static int crn_fiber_snap_cb(uint64_t key, void* val, void* arg) {
     (void)key;
     fiber* gr = (fiber*)val;
     crn_fiber_snap* s = (crn_fiber_snap*)arg;
@@ -3065,7 +3067,7 @@ int crn_get_fibers(crn_fiber_info* out, int cap) {
          * 它是非阻塞 trylock，忙时让出一次再重试，避免和调度器互相卡住。
          */
         for (int retry = 0; retry < 3; retry++) {
-            if (crnmap_foreach(mc->grs, crn_fiber_snap_cb, &s)) {
+            if (cxlfhash_foreach(mc->grs, crn_fiber_snap_cb, &s) == 0) {
                 break;
             }
             crn_fiber_yield();

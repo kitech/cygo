@@ -15,12 +15,6 @@
 #include "coronagc.h"
 #include "cxatomic.h"
 
-#if defined(USE_BDWGC)
-# define CXLF_ALLOC(sz) crn_gc_malloc(sz) // 必须是 GC 可见内存，节点内含 fiber* 根
-#else
-# define CXLF_ALLOC(sz) calloc(1, (sz))
-#endif
-
 typedef struct cxlfnode {
     struct cds_lfht_node node;
     uint64_t key;
@@ -33,21 +27,33 @@ struct cxlfhash {
 };
 
 // ---- rculfhash 内部内存：全部走 GC ----
-#if defined(USE_BDWGC)
+// rculfhash 的 resize/call_rcu 辅助线程不是 corona machine，BDWGC 可能不认识它；
+// 首次从该线程分配前先注册，否则会 "Collecting from unknown thread"。
+static void cxlf_ht_ensure_thread(void) {
+    if (GC_thread_is_registered()) { return; }
+    struct GC_stack_base sb;
+    if (GC_get_stack_base(&sb) == GC_SUCCESS) {
+        (void)GC_register_my_thread(&sb);
+    }
+}
 static void* cxlf_ht_malloc(void* state, size_t size) {
     (void)state;
+    cxlf_ht_ensure_thread();
     return crn_gc_malloc(size);
 }
 static void* cxlf_ht_calloc(void* state, size_t nmemb, size_t size) {
     (void)state;
+    cxlf_ht_ensure_thread();
     return crn_gc_calloc(nmemb, size);
 }
 static void* cxlf_ht_realloc(void* state, void* ptr, size_t size) {
     (void)state;
+    cxlf_ht_ensure_thread();
     return crn_gc_realloc(ptr, size);
 }
 static void* cxlf_ht_aligned_alloc(void* state, size_t align, size_t size) {
     (void)state;
+    cxlf_ht_ensure_thread();
     void* p = NULL;
     if (GC_posix_memalign(&p, align, size) != 0) { return NULL; }
     return p;
@@ -57,30 +63,6 @@ static void cxlf_ht_free(void* state, void* ptr) {
     // 交给 GC 回收；显式 free 会破坏并发引用的生命周期保证。
     (void)ptr;
 }
-#else
-static void* cxlf_ht_malloc(void* state, size_t size) {
-    (void)state;
-    return malloc(size);
-}
-static void* cxlf_ht_calloc(void* state, size_t nmemb, size_t size) {
-    (void)state;
-    return calloc(nmemb, size);
-}
-static void* cxlf_ht_realloc(void* state, void* ptr, size_t size) {
-    (void)state;
-    return realloc(ptr, size);
-}
-static void* cxlf_ht_aligned_alloc(void* state, size_t align, size_t size) {
-    (void)state;
-    void* p = NULL;
-    if (posix_memalign(&p, align, size) != 0) { return NULL; }
-    return p;
-}
-static void cxlf_ht_free(void* state, void* ptr) {
-    (void)state;
-    free(ptr);
-}
-#endif
 
 static const struct cds_lfht_alloc cxlfhash_ht_alloc = {
     .malloc = cxlf_ht_malloc,
@@ -104,17 +86,20 @@ static int cxlfhash_match(struct cds_lfht_node* node, const void* key) {
 }
 
 cxlfhash* cxlfhash_new(uint64_t buckets) {
-    cxlfhash* ht = (cxlfhash*)CXLF_ALLOC(sizeof(*ht));
+    cxlfhash* ht = (cxlfhash*)crn_gc_malloc(sizeof(*ht));
     assert(ht != NULL);
     unsigned long init = buckets > 0 ? (unsigned long)buckets : 64;
-    ht->ht = cds_lfht_new_with_flavor_alloc(init, 1, 0, CDS_LFHT_AUTO_RESIZE,
+    // 不用 CDS_LFHT_AUTO_RESIZE：自动扩容会启动 liburcu 的 call_rcu 工作线程，
+    // 该线程与 corona 的停世界/信号机制冲突（实测 "Signals delivery fails"）。
+    // 容量在创建时给定，链长随负载增长。
+    ht->ht = cds_lfht_new_with_flavor_alloc(init, 1, 0, 0,
                                            &rcu_flavor, &cxlfhash_ht_alloc, NULL);
     assert(ht->ht != NULL);
     return ht;
 }
 
 void cxlfhash_add(cxlfhash* ht, uint64_t key, void* val) {
-    cxlfnode* n = (cxlfnode*)CXLF_ALLOC(sizeof(*n));
+    cxlfnode* n = (cxlfnode*)crn_gc_malloc(sizeof(*n));
     assert(n != NULL);
     n->key = key;
     n->val = val;

@@ -79,6 +79,14 @@ if(CRN_IS_ANDROID)
   list(APPEND corona_c_srcs ${mydir}/3rdparty/libco/libco.c)
 endif()
 
+# 哈希表后端：POSIX 用 3rdparty/userspace-rcu(v0.15.7)，Windows 用 collectc。
+if(NOT WIN32)
+  list(APPEND corona_c_srcs ${mydir}/corona-c/cxlfhash_rculf.c)
+  include_directories(${mydir}/3rdparty/userspace-rcu/build/inst/include)
+else()
+  list(APPEND corona_c_srcs ${mydir}/corona-c/cxlfhash_crnmap.c)
+endif()
+
 # include_directories(${party3dir}/plthook)
 # set(plthook_c_srcs
 #    ${party3dir}/plthook/plthook_elf.c
@@ -242,6 +250,11 @@ find_library(LIBGC gc)
 find_file(GC_H gc.h)
 find_file(EVENT_H event.h)
 find_library(LIBSIGSEGV sigsegv)
+if(NOT WIN32)
+  find_library(LIBURCU_QSBR urcu-qsbr PATHS ${mydir}/3rdparty/userspace-rcu/build/inst/lib NO_DEFAULT_PATH)
+  find_library(LIBURCU_CDS urcu-cds PATHS ${mydir}/3rdparty/userspace-rcu/build/inst/lib NO_DEFAULT_PATH)
+  find_library(LIBURCU_COMMON urcu-common PATHS ${mydir}/3rdparty/userspace-rcu/build/inst/lib NO_DEFAULT_PATH)
+endif()
 
 cmake_path(GET GC_H PARENT_PATH GC_INCDIR)
 cmake_path(GET EVENT_H PARENT_PATH EVENT_INCDIR)
@@ -320,8 +333,13 @@ set_target_properties(crn_sh PROPERTIES COMPILE_FLAGS ${corona_c_flags})
 
 set(gclib ${LIBGC} ${LIBSIGSEGV})
 set(libevents_ldflags ${LIBEVENT2} ${LIBEVENT1})
+if(NOT WIN32)
+  set(urcu_ldflags ${LIBURCU_QSBR} ${LIBURCU_CDS} ${LIBURCU_COMMON})
+else()
+  set(urcu_ldflags "")
+endif()
 set(cxrt_ldflags ${gclib}  -lpthread -ldl -lc)
-target_link_libraries(crn_sh ${libevents_ldflags} ${cxrt_ldflags})
+target_link_libraries(crn_sh ${libevents_ldflags} ${cxrt_ldflags} ${urcu_ldflags})
 
 # target_link_libraries(crn_sh ${LIBGC} ${LIBEVENT1} ${LIBEVENT2} ${LIBSIGSEGV})
 # target_link_libraries(crn_sh "${libevents_ldflags} ${cxrt_ldflags}")

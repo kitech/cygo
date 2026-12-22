@@ -23,6 +23,7 @@
 #include "coronagc.h"
 #include "coronapriv.h"
 #include "crnref.h"
+#include "cxlfhash.h"
 #include "futex.h"
 #include "yieldtypes.h"
 
@@ -126,6 +127,7 @@ void netpoller_loop() {
     assert(rv == 0);
 
     for (;;) {
+        cxlfhash_quiescent(); // 即将进入事件循环长等待
         rv = event_base_loop(np->loop, EVLOOP_NO_EXIT_ON_EMPTY);
         // 原代码丢弃 event_base_dispatch 返回值并立刻重试；kqueue 报错时
         // kevent 会立即返回，形成系统调用级忙循环，栈正好停在那一行。

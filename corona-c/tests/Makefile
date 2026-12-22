@@ -7,14 +7,16 @@ SRCDIR=..
 CFLAGS=-g -O0 -std=c11 -D_GNU_SOURCE -D_XOPEN_SOURCE=600 -DNRDEBUG -DCORO_STACKALLOC -DCORO_UCONTEXT \
   -DHAVE_UCONTEXT_H -DHAVE_SETJMP_H -DHAVE_SIGALTSTACK -DGC_THREADS -DLOG_USE_COLOR \
   -I$(SRCDIR) -I$(SRCDIR)/zigsrc -I$(SRCDIR)/c3src -I$(ROOT) -I$(ROOT)/src -I. -I/opt/local/include \
-  -I$(ROOT)/3rdparty/cltc/src -I$(ROOT)/3rdparty/cltc/src/include -I$(ROOT)/3rdparty
+  -I$(ROOT)/3rdparty/cltc -I$(ROOT)/3rdparty/cltc/src -I$(ROOT)/3rdparty/cltc/src/include -I$(ROOT)/3rdparty \
+  -I$(ROOT)/3rdparty/userspace-rcu/build/inst/include
 ifeq ($(shell uname -s),Darwin)
 CFLAGS += -D_DARWIN_C_SOURCE
 endif
-LDFLAGS=-levent -levent_pthreads -lgc -lpthread -ldl -lsigsegv  -L/opt/local/lib
+LDFLAGS=-levent -levent_pthreads -lgc -lpthread -ldl -lsigsegv  -L/opt/local/lib \
+  -L$(ROOT)/3rdparty/userspace-rcu/build/inst/lib -lurcu-qsbr -lurcu-cds -lurcu-common
 
 LIBSRCS = coro.c corowp.c iohook.c iohookcb.c iohook2.c futex.c corona_util.c \
-  rxilog.c cxatomic.c datstu.c szqueue.c chan.c hchan.c hselect.c netpoller_event.c \
+  rxilog.c cxatomic.c cxlfhash_rculf.c datstu.c szqueue.c chan.c hchan.c hselect.c netpoller_event.c \
   coronagc.c corona.c functrace.c creflect.o
 LIBOBJS = $(patsubst %.c,%.o,$(filter %.c,$(LIBSRCS)))
 

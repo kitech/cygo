@@ -71,6 +71,7 @@ const corona_srcs: []const []const u8 = &.{
     "corona_util.c",
     "rxilog.c",
     "cxatomic.c",
+    "cxlfhash_rculf.c",
     "datstu.c",
     "szqueue.c",
     "chan.c",
@@ -202,7 +203,7 @@ pub fn build(b: *std.Build) void {
     addCrnSources(b, crn_sh, cflags, backend_file, is_android);
     crn_sh.root_module.addObjectFile(zig_demo.getEmittedBin());
     crn_sh.root_module.linkLibrary(cxrt); // CMake: target_link_libraries(crn_sh cxrt)
-    linkRuntimeLibs(crn_sh, want_execinfo); // + ${LIBGC} ${LIBEVENT1} ${LIBEVENT2} ${LIBSIGSEGV}
+    linkRuntimeLibs(b, crn_sh, want_execinfo); // + ${LIBGC} ${LIBEVENT1} ${LIBEVENT2} ${LIBSIGSEGV}
     b.installArtifact(crn_sh);
 
     // ------------------------------------------------------------ corona exe
@@ -224,7 +225,7 @@ pub fn build(b: *std.Build) void {
     exe.root_module.linkLibrary(cxrt); // CMake: link crn cxrt ${LIBGC}
     exe.rdynamic = true; // replaces -Wl,--export-dynamic (PLT hooks)
 
-    linkRuntimeLibs(exe, want_execinfo);
+    linkRuntimeLibs(b, exe, want_execinfo);
 
     b.installArtifact(exe);
     const corona_step = b.step("corona", "Build the corona demo");
@@ -251,7 +252,7 @@ pub fn build(b: *std.Build) void {
     exe2.root_module.linkLibrary(crn);
     exe2.root_module.linkLibrary(cxrt);
     exe2.rdynamic = true;
-    linkRuntimeLibs(exe2, want_execinfo);
+    linkRuntimeLibs(b, exe2, want_execinfo);
     b.installArtifact(exe2);
     const corona2_build_step = b.step("corona2", "Build the main2 soak driver");
     corona2_build_step.dependOn(&b.addInstallArtifact(exe2, .{}).step);
@@ -285,7 +286,7 @@ pub fn build(b: *std.Build) void {
         t.root_module.addIncludePath(b.path("../3rdparty"));
         t.root_module.linkLibrary(crn);
         t.root_module.linkLibrary(cxrt);
-        linkRuntimeLibs(t, want_execinfo);
+        linkRuntimeLibs(b, t, want_execinfo);
 
         test_step.dependOn(&t.step);
         const run_t = b.addRunArtifact(t);
@@ -368,7 +369,7 @@ fn buildWindows(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     // iohook 用 iohook_win.c 替身，netpoller 用 libevent 后端。
     const win_srcs: []const []const u8 = &.{
         "coro.c", "corowp.c", "futex.c", "corona_util.c", "rxilog.c",
-        "cxatomic.c", "datstu.c", "szqueue.c", "chan.c", "hchan.c",
+        "cxatomic.c", "cxlfhash_crnmap.c", "datstu.c", "szqueue.c", "chan.c", "hchan.c",
         "hselect.c", "coronagc.c", "corona.c",
         "iohook_win.c", "netpoller_event.c",
     };
@@ -461,11 +462,16 @@ fn addCrnSources(
     c.root_module.addIncludePath(b.path("../3rdparty/cltc/src"));
     c.root_module.addIncludePath(b.path("../3rdparty/cltc/src/include"));
     c.root_module.addIncludePath(b.path("../3rdparty"));
+    c.root_module.addIncludePath(b.path("../3rdparty/userspace-rcu/build/inst/include"));
 }
 
-fn linkRuntimeLibs(c: *std.Build.Step.Compile, want_execinfo: bool) void {
+fn linkRuntimeLibs(b: *std.Build, c: *std.Build.Step.Compile, want_execinfo: bool) void {
     for ([_][]const u8{ "gc", "event", "event_pthreads", "sigsegv", "dl", "pthread" }) |l| {
         c.root_module.linkSystemLibrary(l, .{});
+    }
+    // 3rdparty/userspace-rcu v0.15.7（POSIX 哈希表后端）
+    for ([_][]const u8{ "liburcu-qsbr.a", "liburcu-cds.a", "liburcu-common.a" }) |f| {
+        c.root_module.addObjectFile(b.path(b.fmt("../3rdparty/userspace-rcu/build/inst/lib/{s}", .{f})));
     }
     // bionic/musl: backtrace()/backtrace_symbols_fd() live in libexecinfo,
     // not libc (see the __has_include guard in src/cxrtbase.c and main2.c).
