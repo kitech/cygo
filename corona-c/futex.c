@@ -8,6 +8,7 @@
 #include "iohook.h"
 #endif
 #include "futex.h"
+#include "cxlfqueue.h"
 #include "coronagc.h"
 #include "coronapriv.h"
 
@@ -91,7 +92,7 @@ crn_mutex* crn_mutex_new() {
     assert(rv == 0);
     rv = pthread_mutex_init(&mup->qmu, 0);
     assert(rv == 0);
-    mup->waitq = crnqueue_new();
+    mup->waitq = cxlfqueue_new();
     return mup;
 }
 int crn_mutex_lock(crn_mutex *mutex)
@@ -104,8 +105,7 @@ int crn_mutex_lock(crn_mutex *mutex)
     pthread_mutex_lock(&mutex->qmu);
     bool bv = cxatomic_casptr((void**)&mutex->holder, nilptr, mygr);
     if (!bv) {
-        int rv = crnqueue_enqueue(mutex->waitq, mygr);
-        assert(rv == CC_OK);
+        cxlfqueue_push(mutex->waitq, mygr);
     }
     pthread_mutex_unlock(&mutex->qmu);
     if (!bv) {
@@ -143,7 +143,7 @@ int crn_mutex_unlock(crn_mutex *mutex)
     fiber* wgr = nilptr;
     pthread_mutex_lock(&mutex->qmu);
     cxatomic_setptr((void**)&mutex->holder, nilptr);
-    int rv2 = crnqueue_poll(mutex->waitq, &wtgr);
+    wtgr = cxlfqueue_pop(mutex->waitq);
     if (wtgr != nilptr) {
         // handoff 预约必须在 qmu 内发布：放到 qmu 释放之后就留下窗口，
         // 第三个 fiber 会把 holder 从 nil CAS 成自己、抢走真实锁，随后被
@@ -153,7 +153,6 @@ int crn_mutex_unlock(crn_mutex *mutex)
     }
     pthread_mutex_unlock(&mutex->qmu);
     // empty queue is normal: nobody waiting
-    assert(rv2 == CC_OK || rv2 == CC_ERR_OUT_OF_RANGE);
     int rv = pthread_mutex_unlock(&mutex->lock);
     crn_post_gclock_proc(__func__);
     assert(rv == 0);
@@ -180,7 +179,7 @@ crn_cond* crn_cond_new(crn_mutex* mutex) {
     assert(rv == 0);
     assert(mutex != 0);
     cdp->mutex = mutex;
-    cdp->waitq = crnqueue_new();
+    cdp->waitq = cxlfqueue_new();
     return cdp;
 }
 int crn_cond_timedwait(crn_cond * cond, const struct timespec * abstime)

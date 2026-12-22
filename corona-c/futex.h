@@ -25,17 +25,18 @@ int pcond_init(pcond_t *cond, const pcondattr_t *attr);
 //
 typedef struct fiber fiber;
 typedef struct crnqueue crnqueue;
+struct cxlfqueue;
 typedef struct crn_mutex {
     pthread_mutex_t lock;
     pthread_mutex_t qmu; // protects holder+waitq against lost wakeups
-    crnqueue* waitq; // fiber*
+    struct cxlfqueue* waitq; // fiber*
     fiber* holder; // fiber*
 } crn_mutex;
 typedef pthread_mutexattr_t crn_mutexattr;
 typedef struct crn_cond {
     pthread_cond_t cd;
     crn_mutex* mutex;
-    crnqueue* waitq; // fiber*
+    struct cxlfqueue* waitq; // fiber*
     fiber* holder; // fiber*
 } crn_cond;
 typedef pthread_condattr_t crn_condattr;

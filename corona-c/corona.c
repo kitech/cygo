@@ -1,6 +1,7 @@
 
 #include "cxatomic.h"
 #include "cxlfhash.h"
+#include "cxlfqueue.h"
 #include "corona_util.h"
 #include "coronagc.h"
 #include "futex.h"
@@ -80,11 +81,11 @@ typedef struct yieldinfo {
 } yieldinfo;
 typedef struct machine {
     int id; // mcid
-    crnqueue* ngrs; // fiber*  新任务，未分配栈
+    cxlfqueue* ngrs; // fiber*  新任务，未分配栈
     cxlfhash* grs;  // # grid => fiber*
     fiber* curgr;   // 当前在执行的, 这好像得用栈结构吗？(应该不需要，fibers之间是并列关系)
     // 需要执行的队列，runnable状态的。在新fiber，恢复fiber时加到该队列
-    crnunique* runq; // grid
+    cxlfqueue* runq; // grid
     pmutex_t pkmu; // pack lock
     pcond_t pkcd;
     int parking;
@@ -1032,7 +1033,7 @@ static void unique_finalizer(void* q) {
     lerror("mc unique dtor %p\n", q);
     assert(1==2);
 }
-static crnqueue* refq = 0;
+static cxlfqueue* refq = 0;
 machine* crn_machine_new(int id) {
     machine* mc = (machine*)crn_gc_malloc(sizeof(machine));
     crn_set_finalizer(mc,machine_finalizer);
@@ -1040,18 +1041,18 @@ machine* crn_machine_new(int id) {
     pmutex_init(&mc->pkmu, nilptr);
     pcond_init(&mc->pkcd, nilptr);
     mc->grs = cxlfhash_new(16384); // 固定容量；不自动扩容（与停世界冲突）
-    mc->ngrs = crnqueue_new();
+    mc->ngrs = cxlfqueue_new();
     crn_set_finalizer(mc->ngrs, queue_finalizer);
-    mc->runq = crnunique_new();
+    mc->runq = cxlfqueue_new_unique();
     crn_set_finalizer(mc->runq, unique_finalizer);
     // corowp_create(&mc->coctx0, 0, 0, 0, 0);
     //
 
     if (refq==0) {
-        refq = crnqueue_new();
+        refq = cxlfqueue_new();
     }
-    crnqueue_enqueue(refq, mc->ngrs);
-    crnqueue_enqueue(refq, mc->runq);
+    cxlfqueue_push(refq, mc->ngrs);
+    cxlfqueue_push(refq, mc->runq);
     return mc;
 }
 void crn_machine_init_crctx(machine* mc) {
@@ -1116,8 +1117,8 @@ void crn_machine_gradd(machine* mc, fiber* gr) {
     cxlfhash_add(mc->grs, (uint64_t)gr->id, gr);
 }
 void crn_machine_grtorunq(machine* mc, int id) {
-    int rv = crnunique_enqueue(mc->runq, (void*)(uintptr_t)id);
-    assert(rv == CC_OK);
+    // 重复入队返回 false 属正常情况，旧 crnunique_enqueue 也视为成功
+    (void)cxlfqueue_push_unique(mc->runq, (void*)(uintptr_t)id);
 }
 fiber* __attribute__((no_instrument_function))
 crn_machine_grget(machine* mc, int id) {
@@ -1443,7 +1444,7 @@ int crn_post_sized(coro_func fn, void*arg, size_t stksz) {
     // linfo("mc=%p, %d %p, %d\n", mc, mc->id, mc->ngrs, queue_size(mc->ngrs));
     if (mc != 0 && mc->id != 1) {
         // FIXME
-        linfo("nothing mc=%p, %d %p, %d\n", mc, mc->id, mc->ngrs, crnqueue_size(mc->ngrs));
+        linfo("nothing mc=%p, %d %p, %d\n", mc, mc->id, mc->ngrs, (int)cxlfqueue_size(mc->ngrs));
         return -1;
     }
 
@@ -1451,9 +1452,8 @@ int crn_post_sized(coro_func fn, void*arg, size_t stksz) {
     fiber* gr = crn_fiber_new(id, fn, arg);
     crn_fiber_new2(gr, stksz);
     assert(mc->ngrs != nilptr);
-    int rv = crnqueue_enqueue(mc->ngrs, gr);
-    assert(rv == CC_OK);
-    int qsz = crnqueue_size(mc->ngrs);
+    cxlfqueue_push(mc->ngrs, gr);
+    int qsz = (int)cxlfqueue_size(mc->ngrs);
     // dumphtkeys(gnr__->mchs);
     // 不能在 fiber 上下文做会分配的校验：checkhtkeys -> crnmap_get_keys
     // 会持 mchs->mu 再分配 Array，可能触发 GC 并与切换窗口互相等待。
@@ -1528,7 +1528,7 @@ static void* crn_procer1(void*arg) {
 
     for (;;) {
         int64_t wake_epoch = cxatomic_geti64(&mc->wake_epoch);
-        int newgn = crnqueue_size(mc->ngrs);
+        int newgn = (int)cxlfqueue_size(mc->ngrs);
         int oldgn = (int)cxlfhash_size(mc->grs);
         if (newgn == 0 && oldgn == 0) {
             cxlfhash_quiescent(); // 即将长等待：向 RCU 报告静默
@@ -1549,9 +1549,7 @@ static void* crn_procer1(void*arg) {
 
         /* linfo("newgr %d, oldgr %d\n", newgn, oldgn); */
         for (int cnt = 0; newgn > 0; cnt++) {
-            fiber* newgr = nilptr;
-            int rv = crnqueue_poll(mc->ngrs, (void**)&newgr);
-            assert(rv == CC_OK || rv == CC_ERR_OUT_OF_RANGE);
+            fiber* newgr = (fiber*)cxlfqueue_pop(mc->ngrs);
             if (newgr == nilptr) {
                 assert(cnt >= newgn);
                 break;
@@ -1637,7 +1635,7 @@ static void* crn_procer1(void*arg) {
                 break;
             }
 
-	    newgn = crnqueue_size(mc->ngrs);
+	    newgn = (int)cxlfqueue_size(mc->ngrs);
 	    oldgn = (int)cxlfhash_size(mc->grs);
             if (mct != nilptr) {
                 crn_machine_gradd(mct, gr);
@@ -1687,13 +1685,11 @@ static bool crn_fiber_runnable_filter(void* tmp) {
 static
 fiber* crn_sched_get_ready_one(machine*mc) {
     while(1) { // make effort to get one
-    void* grid_ = 0;
-    int grid = 0;
-    int rv = crnunique_poll(mc->runq, (void**)&grid_);
-    grid = (int)(uintptr_t)grid_;
+    void* grid_ = cxlfqueue_pop(mc->runq);
+    if (grid_ == NULL) return nilptr;
+    int grid = (int)(uintptr_t)grid_;
     // linfo("rv=%d, mcid=%d gric=%d\n", rv, mc->id, grid);
-    if (rv == CC_ERR_OUT_OF_RANGE) return nilptr;
-    if (rv == CC_OK && grid != 0) {
+    if (grid != 0) {
         fiber* gr = crn_machine_grget(mc, grid);
         if (gr == nilptr) {
             linfo("why grid not exist? %d\n", grid);
@@ -1871,10 +1867,10 @@ static void* crn_procerx(void*arg) {
                     continue;
                 }
             }
-            if (crnunique_size(mc->runq) > 0) { continue; }
+            if (cxlfqueue_size(mc->runq) > 0) { continue; }
         }
         {
-            int runqsz = crnunique_size(mc->runq);
+            int runqsz = (int)cxlfqueue_size(mc->runq);
             if (stopworld && runqsz == 0) {
                 linfo("no task, parking... %d by %d\n", mc->id, stopworld);
             }else if (stopworld && runqsz > 0) {
@@ -2811,7 +2807,7 @@ void crn_dump_fibers() {
         crn_dumpctx dctx = { i, nowt, 0 };
         cxlfhash_foreach(mc->grs, crn_dump_fiber_cb, &dctx);
         grcnt += dctx.grcnt;
-        linfo2("mc=%d pk=%d runq=%d\n", i, mc->parking, crnunique_size(mc->runq));
+        linfo2("mc=%d pk=%d runq=%d\n", i, mc->parking, (int)cxlfqueue_size(mc->runq));
     }
     linfo2("grcnt=%d\n", grcnt);
 }
@@ -2988,7 +2984,7 @@ void crn_get_stats(crn_inner_stats* st) {
         if (i == 2) continue;
         int rv = crnmap_get(nr->mchs, (uintptr_t)i, (void**)&mc);
         assert(rv == CC_OK || rv == CC_ERR_KEY_NOT_FOUND || rv == CC_ERR_OUT_OF_RANGE);
-        int fibnum1 = crnqueue_size(mc->ngrs);
+        int fibnum1 = (int)cxlfqueue_size(mc->ngrs);
         int fibnum2 = (int)cxlfhash_size(mc->grs);
         st->fiber_totcnt += fibnum1 + fibnum2;
         if (mc->parking == 0) st->mch_actcnt += 1;
