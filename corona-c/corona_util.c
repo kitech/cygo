@@ -44,18 +44,17 @@ void crn_fault_mask_add(sigset_t* set) {
     if (rst > 0 && rst != sus) sigaddset(set, rst);
 }
 void crn_gc_signals_onstack(void) {
-    int sigs[2];
-    sigs[0] = GC_get_suspend_signal();
-    sigs[1] = GC_get_thr_restart_signal();
-    for (int i = 0; i < 2; i++) {
-        int sig = sigs[i];
-        if (sig <= 0) continue;
-        struct sigaction sa;
-        if (sigaction(sig, NULL, &sa) != 0) continue;
-        if (sa.sa_flags & SA_ONSTACK) continue;
-        sa.sa_flags |= SA_ONSTACK;
-        (void)sigaction(sig, &sa, 0);
-    }
+    // Only the restart signal may run on the altstack.  If the *suspend*
+    // signal also uses it, BDWGC scans just the altstack for that thread and
+    // misses the real fiber/pthread stack roots -> premature collection,
+    // UAF and random SIGSEGV/SIGBUS (observed as GC_finalize crashes).
+    int sig = GC_get_thr_restart_signal();
+    if (sig <= 0) return;
+    struct sigaction sa;
+    if (sigaction(sig, NULL, &sa) != 0) return;
+    if (sa.sa_flags & SA_ONSTACK) return;
+    sa.sa_flags |= SA_ONSTACK;
+    (void)sigaction(sig, &sa, 0);
 }
 
 void crn_gc_register_altstack_self(void) {
