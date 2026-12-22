@@ -98,17 +98,23 @@ cxlfhash* cxlfhash_new(uint64_t buckets) {
     return ht;
 }
 
-void cxlfhash_add(cxlfhash* ht, uint64_t key, void* val) {
+bool cxlfhash_add_unique(cxlfhash* ht, uint64_t key, void* val) {
     cxlfnode* n = (cxlfnode*)crn_gc_malloc(sizeof(*n));
     assert(n != NULL);
     n->key = key;
     n->val = val;
     struct cds_lfht_node* old = cds_lfht_add_unique(ht->ht,
         cxlfhash_hash64(key), cxlfhash_match, (void*)(uintptr_t)key, &n->node);
-    if (old == &n->node) {
-        cxatomic_addu64(&ht->count, 1);
+    if (old != &n->node) {
+        // 已存在：保留原值；n 未发布，交给 GC 回收
+        return false;
     }
-    // 已存在：保留原值；n 未发布，交给 GC 回收
+    cxatomic_addu64(&ht->count, 1);
+    return true;
+}
+
+void cxlfhash_add(cxlfhash* ht, uint64_t key, void* val) {
+    (void)cxlfhash_add_unique(ht, key, val);
 }
 
 void* cxlfhash_get(cxlfhash* ht, uint64_t key) {

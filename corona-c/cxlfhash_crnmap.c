@@ -26,10 +26,16 @@ void* cxlfhash_get(cxlfhash* ht, uint64_t key) {
     return val;
 }
 
-void cxlfhash_add(cxlfhash* ht, uint64_t key, void* val) {
-    if (crnmap_contains_key(ht->map, (uintptr_t)key)) { return; } // add_unique 语义
+bool cxlfhash_add_unique(cxlfhash* ht, uint64_t key, void* val) {
+    // 注：contains+add 不是原子的；调用方需保证同 key 的并发插入可接受。
+    if (crnmap_contains_key(ht->map, (uintptr_t)key)) { return false; }
     enum cc_stat rv = crnmap_add(ht->map, (uintptr_t)key, val);
     assert(rv == CC_OK);
+    return true;
+}
+
+void cxlfhash_add(cxlfhash* ht, uint64_t key, void* val) {
+    (void)cxlfhash_add_unique(ht, key, val);
 }
 
 void* cxlfhash_remove(cxlfhash* ht, uint64_t key) {

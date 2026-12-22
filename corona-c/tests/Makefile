@@ -16,7 +16,7 @@ LDFLAGS=-levent -levent_pthreads -lgc -lpthread -ldl -lsigsegv  -L/opt/local/lib
   -L$(ROOT)/3rdparty/userspace-rcu/build/lib -lurcu-qsbr -lurcu-cds -lurcu-common
 
 LIBSRCS = coro.c corowp.c iohook.c iohookcb.c iohook2.c futex.c corona_util.c \
-  rxilog.c cxatomic.c cxlfhash_rculf.c datstu.c szqueue.c chan.c hchan.c hselect.c netpoller_event.c \
+  rxilog.c cxatomic.c cxlfhash_rculf.c cxlfqueue.c datstu.c szqueue.c chan.c hchan.c hselect.c netpoller_event.c \
   coronagc.c corona.c functrace.c creflect.o
 LIBOBJS = $(patsubst %.c,%.o,$(filter %.c,$(LIBSRCS)))
 

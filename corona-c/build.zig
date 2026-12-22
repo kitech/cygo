@@ -72,6 +72,7 @@ const corona_srcs: []const []const u8 = &.{
     "rxilog.c",
     "cxatomic.c",
     "cxlfhash_rculf.c",
+    "cxlfqueue.c",
     "datstu.c",
     "szqueue.c",
     "chan.c",
@@ -369,7 +370,7 @@ fn buildWindows(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     // iohook 用 iohook_win.c 替身，netpoller 用 libevent 后端。
     const win_srcs: []const []const u8 = &.{
         "coro.c", "corowp.c", "futex.c", "corona_util.c", "rxilog.c",
-        "cxatomic.c", "cxlfhash_crnmap.c", "datstu.c", "szqueue.c", "chan.c", "hchan.c",
+        "cxatomic.c", "cxlfhash_crnmap.c", "cxlfqueue.c", "datstu.c", "szqueue.c", "chan.c", "hchan.c",
         "hselect.c", "coronagc.c", "corona.c",
         "iohook_win.c", "netpoller_event.c",
     };

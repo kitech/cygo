@@ -3,7 +3,7 @@
   "sources": ["winprobe.c3"],
   "c-sources": [
     "../coro.c", "../corowp.c", "../futex.c", "../corona_util.c",
-    "../rxilog.c", "../cxatomic.c", "../cxlfhash_crnmap.c", "../datstu.c", "../szqueue.c",
+    "../rxilog.c", "../cxatomic.c", "../cxlfhash_crnmap.c", "../cxlfqueue.c", "../datstu.c", "../szqueue.c",
     "../chan.c", "../hchan.c", "../hselect.c", "../coronagc.c",
     "../corona.c", "../iohook_win.c", "../netpoller_event.c",
     "../../3rdparty/libco/libco.c",

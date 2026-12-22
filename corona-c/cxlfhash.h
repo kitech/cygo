@@ -1,6 +1,7 @@
 #ifndef CXLFHASH_H
 #define CXLFHASH_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 // 统一哈希表接口：
@@ -15,6 +16,7 @@ typedef int (*cxlfhash_iter_fn)(uint64_t key, void* val, void* arg);
 cxlfhash* cxlfhash_new(uint64_t buckets);
 void* cxlfhash_get(cxlfhash* ht, uint64_t key);
 void cxlfhash_add(cxlfhash* ht, uint64_t key, void* val);
+bool cxlfhash_add_unique(cxlfhash* ht, uint64_t key, void* val); // true=本次新增
 void* cxlfhash_remove(cxlfhash* ht, uint64_t key);
 void* cxlfhash_take(cxlfhash* ht);
 uint64_t cxlfhash_size(cxlfhash* ht);
