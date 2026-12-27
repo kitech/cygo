@@ -41,6 +41,8 @@ static int thread_getstack(pthread_t pth, void** stk, size_t* size) {
 }
 #elif defined(__ANDROID__)
 #include <sys/prctl.h>
+#include <fcntl.h>
+#include <sys/syscall.h>
 #if __ANDROID_API__ >= 26
 #define thread_setname0(name) pthread_setname_np(pthread_self(), name)
 #define thread_setname(th, name) pthread_setname_np(th, name)
@@ -48,10 +50,93 @@ static int thread_getstack(pthread_t pth, void** stk, size_t* size) {
 #define thread_setname0(name) prctl(PR_SET_NAME, (name), 0, 0, 0)
 #define thread_setname(th, name) prctl(PR_SET_NAME, (name), 0, 0, 0)
 #endif
+static int crn_android_read_stack_vma(uintptr_t sp, uintptr_t* out_lo, uintptr_t* out_hi) {
+    int fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/maps", O_RDONLY, 0);
+    if (fd < 0) return -1;
+    char buf[4096];
+    char line[512];
+    int llen = 0;
+    int found = -1;
+    for (;;) {
+        long n = syscall(SYS_read, fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (long i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\n' || llen >= (int)sizeof(line) - 1) {
+                line[llen] = 0;
+                uintptr_t lo = 0;
+                uintptr_t hi = 0;
+                int j = 0;
+                int ok = 0;
+                while (line[j] != 0 && line[j] != '-') {
+                    char ch = line[j];
+                    int v = -1;
+                    if (ch >= '0' && ch <= '9') v = ch - '0';
+                    else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10;
+                    else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
+                    if (v < 0) break;
+                    lo = (lo << 4) | (uintptr_t)v;
+                    j++;
+                }
+                if (line[j] == '-') {
+                    j++;
+                    ok = 1;
+                    while (line[j] != 0 && line[j] != ' ') {
+                        char ch = line[j];
+                        int v = -1;
+                        if (ch >= '0' && ch <= '9') v = ch - '0';
+                        else if (ch >= 'a' && ch <= 'f') v = ch - 'a' + 10;
+                        else if (ch >= 'A' && ch <= 'F') v = ch - 'A' + 10;
+                        if (v < 0) {
+                            ok = 0;
+                            break;
+                        }
+                        hi = (hi << 4) | (uintptr_t)v;
+                        j++;
+                    }
+                }
+                if (ok && lo <= sp && sp < hi) {
+                    *out_lo = lo;
+                    *out_hi = hi;
+                    found = 0;
+                    break;
+                }
+                llen = 0;
+            } else {
+                line[llen++] = c;
+            }
+        }
+        if (found == 0) break;
+    }
+    syscall(SYS_close, fd);
+    return found;
+}
 static int thread_getstack(pthread_t pth, void** stk, size_t* size) {
     int ret = 0; pthread_attr_t attr;
     ret = pthread_getattr_np(pth, &attr); assert(ret == 0);
     ret = pthread_attr_getstack(&attr, stk, size); assert(ret == 0);
+    size_t guard = 0;
+    if (ret == 0 && pthread_attr_getguardsize(&attr, &guard) == 0
+        && guard > 0 && *size > guard) {
+        *stk = (char*)*stk + guard;
+        *size -= guard;
+    }
+    if (ret == 0) {
+        uintptr_t here = (uintptr_t)&ret;
+        uintptr_t vma_lo = 0;
+        uintptr_t vma_hi = 0;
+        if (crn_android_read_stack_vma(here, &vma_lo, &vma_hi) == 0) {
+            uintptr_t lo = (uintptr_t)*stk;
+            uintptr_t hi = lo + *size;
+            if (vma_lo > lo) lo = vma_lo;
+            if (vma_hi < hi) hi = vma_hi;
+            if (hi > lo) {
+                *stk = (void*)lo;
+                *size = (size_t)(hi - lo);
+            }
+        }
+    }
+    pthread_attr_destroy(&attr);
     return ret;
 }
 #elif defined(__FreeBSD__)
