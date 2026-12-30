@@ -220,6 +220,14 @@ extern gethostbyname_t gethostbyname_f;
 
 typedef struct hostent *(*gethostbyname2_t)(const char *name, int af);
 extern gethostbyname2_t gethostbyname2_f;
+
+typedef struct hostent *(*gethostbyaddr_t)(const void *addr, socklen_t len, int type);
+extern gethostbyaddr_t gethostbyaddr_f;
+
+typedef int (*getnameinfo_t)(const struct sockaddr *sa, socklen_t salen,
+                             char *host, socklen_t hostlen,
+                             char *serv, socklen_t servlen, int flags);
+extern getnameinfo_t getnameinfo_f;
 #endif
 
 typedef int(*accept_t)(int sockfd, struct sockaddr *addr, socklen_t *addrlen);

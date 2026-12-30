@@ -111,7 +111,7 @@ bool fdcontext_is_file(fdcontext*fdctx) {
     return fdctx->fdty == FDISFILE;
 }
 bool fdcontext_is_nonblocking(fdcontext*fdctx){ return fdctx->isNonBlocking; }
-int fdcontext_get_fdtype(fdcontext*fdctx){ return fdctx->fdty; }
+int fdcontext_get_fdtype(fdcontext*fdctx){ return fdctx ? fdctx->fdty : 0; }
 
 // global static vars
 static hookcb* ghkcb__ = {0};
@@ -283,6 +283,7 @@ bool hookcb_getin_poll(int fd, bool isread) {
 }
 
 fdcontext* hookcb_get_fdcontext(int fd) {
+    if (!gcinited) return 0;
     hookcb* hkcb = hookcb_get();
     if (hkcb == 0) return 0;
 

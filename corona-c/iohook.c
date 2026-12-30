@@ -122,6 +122,8 @@ getpeername_t getpeername_f = NULL;
 getifaddrs_t getifaddrs_f = NULL;
 gethostbyname_t gethostbyname_f = NULL;
 gethostbyname2_t gethostbyname2_f = NULL;
+gethostbyaddr_t gethostbyaddr_f = NULL;
+getnameinfo_t getnameinfo_f = NULL;
 #endif
 
 
@@ -1592,17 +1594,6 @@ int ioctl$NOCANCEL(int fd, unsigned long int request, ...)
     va_end(va);
     return ioctl(fd, request, arg);
 }
-int select$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
-                    fd_set *exceptfds, struct timeval *timeout)
-{
-    return select(nfds, readfds, writefds, exceptfds, timeout);
-}
-int pselect$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
-                     fd_set *exceptfds, const struct timespec *timeout,
-                     const sigset_t *sigmask)
-{
-    return pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask);
-}
 int pselect$DARWIN_EXTSN$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
                                   fd_set *exceptfds,
                                   const struct timespec *timeout,
@@ -1744,6 +1735,77 @@ struct hostent* gethostbyname2(const char* name, int af)
     freeaddrinfo(res);
     if (he == NULL) { h_errno = NO_DATA; }
     return he;
+}
+
+typedef struct crn_haddrbox {
+    struct hostent he;
+    char *aliases[9];
+    char *addr_list[9];
+    unsigned char addrs[8][16];
+    char name[256];
+    char aliasbuf[1024];
+} crn_haddrbox;
+
+static __thread int g_haddr_key;
+
+struct hostent *gethostbyaddr(const void *addr, socklen_t len, int type)
+{
+    if (!gethostbyaddr_f) initHook();
+    if (!gethostbyaddr_f) { h_errno = NO_RECOVERY; return NULL; }
+    struct hostent *h = gethostbyaddr_f(addr, len, type);
+    if (!crn_in_procer() || h == NULL) { return h; }
+
+    crn_haddrbox *box = crn_fiber_getspec(&g_haddr_key);
+    if (box == NULL) {
+        box = crn_gc_malloc(sizeof(*box));
+        if (box == NULL) { return h; }
+        crn_fiber_setspec(&g_haddr_key, box);
+    }
+    memset(box, 0, sizeof(*box));
+
+    const char *nm = (h->h_name != NULL) ? h->h_name : "";
+    strncpy(box->name, nm, sizeof(box->name) - 1);
+
+    size_t off = 0;
+    int na = 0;
+    if (h->h_aliases != NULL) {
+        for (char **pa = h->h_aliases; *pa != NULL && na < 8; pa++) {
+            size_t alen = strlen(*pa) + 1;
+            if (off + alen > sizeof(box->aliasbuf)) { break; }
+            memcpy(box->aliasbuf + off, *pa, alen);
+            box->aliases[na++] = box->aliasbuf + off;
+            off += alen;
+        }
+    }
+    box->aliases[na] = NULL;
+
+    int n = 0;
+    if (h->h_addr_list != NULL && h->h_length > 0) {
+        size_t alen = (size_t)h->h_length;
+        if (alen > sizeof(box->addrs[0])) { alen = sizeof(box->addrs[0]); }
+        for (char **pa = h->h_addr_list; *pa != NULL && n < 8; pa++) {
+            memcpy(box->addrs[n], *pa, alen);
+            box->addr_list[n] = (char *)box->addrs[n];
+            n++;
+        }
+    }
+    box->addr_list[n] = NULL;
+
+    box->he.h_name = box->name;
+    box->he.h_aliases = box->aliases;
+    box->he.h_addrtype = h->h_addrtype;
+    box->he.h_length = h->h_length;
+    box->he.h_addr_list = box->addr_list;
+    return &box->he;
+}
+
+int getnameinfo(const struct sockaddr *sa, socklen_t salen,
+                char *host, socklen_t hostlen,
+                char *serv, socklen_t servlen, int flags)
+{
+    if (!getnameinfo_f) initHook();
+    if (!getnameinfo_f) { errno = ENOSYS; return EAI_SYSTEM; }
+    return getnameinfo_f(sa, salen, host, hostlen, serv, servlen, flags);
 }
 #endif
 
@@ -2405,6 +2467,8 @@ static int doInitHook()
         getifaddrs_f = (getifaddrs_t)dlsym(RTLD_NEXT, "getifaddrs");
         gethostbyname_f = (gethostbyname_t)dlsym(RTLD_NEXT, "gethostbyname");
         gethostbyname2_f = (gethostbyname2_t)dlsym(RTLD_NEXT, "gethostbyname2");
+        gethostbyaddr_f = (gethostbyaddr_t)dlsym(RTLD_NEXT, "gethostbyaddr");
+        getnameinfo_f = (getnameinfo_t)dlsym(RTLD_NEXT, "getnameinfo");
 #endif
         sleep_f = (sleep_t)dlsym(RTLD_NEXT, "sleep");
         usleep_f = (usleep_t)dlsym(RTLD_NEXT, "usleep");
@@ -2654,6 +2718,8 @@ static void crn_rebind_libc_symbols(void)
         { "nanosleep$NOCANCEL", (void *)nanosleep$NOCANCEL, &orig_slot },
         { "gethostbyname", (void *)gethostbyname, &orig_slot },
         { "gethostbyname2", (void *)gethostbyname2, &orig_slot },
+        { "gethostbyaddr", (void *)gethostbyaddr, &orig_slot },
+        { "getnameinfo", (void *)getnameinfo, &orig_slot },
         { "fcntl$NOCANCEL", (void *)fcntl$NOCANCEL, &orig_slot },
         { "ioctl$NOCANCEL", (void *)ioctl$NOCANCEL, &orig_slot },
         { "select$DARWIN_EXTSN", (void *)select, &orig_slot },
@@ -2661,8 +2727,6 @@ static void crn_rebind_libc_symbols(void)
         { "select$DARWIN_EXTSN$NOCANCEL", (void *)select$DARWIN_EXTSN$NOCANCEL, &orig_slot },
         { "sigsuspend$NOCANCEL", (void *)sigsuspend$NOCANCEL, &orig_slot },
         { "openat$NOCANCEL", (void *)openat$NOCANCEL, &orig_slot },
-        { "select$NOCANCEL", (void *)select$NOCANCEL, &orig_slot },
-        { "pselect$NOCANCEL", (void *)pselect$NOCANCEL, &orig_slot },
         { "pselect$DARWIN_EXTSN$NOCANCEL", (void *)pselect$DARWIN_EXTSN$NOCANCEL, &orig_slot },
     };
 
