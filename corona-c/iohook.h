@@ -43,6 +43,9 @@
 #include <sys/epoll.h>
 #include <sys/inotify.h>
 #endif
+#if defined(LIBGO_SYS_Macos)
+#include <sys/event.h>
+#endif
 
 typedef int (*pipe_t)(int pipefd[2]);
 extern pipe_t pipe_f;
@@ -119,6 +122,16 @@ extern select_t select_f;
 typedef int(*pselect_t)(int nfds, fd_set *readfds, fd_set *writefds,
         fd_set *exceptfds, const struct timespec *timeout, const sigset_t *sigmask);
 extern pselect_t pselect_f;
+
+#if defined(LIBGO_SYS_Macos)
+typedef int (*kqueue_t)(void);
+extern kqueue_t kqueue_f;
+
+typedef int (*kevent_t)(int kq, const struct kevent *changelist, int nchanges,
+                        struct kevent *eventlist, int nevents,
+                        const struct timespec *timeout);
+extern kevent_t kevent_f;
+#endif
 
 typedef int(*accept_t)(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 extern accept_t accept_f;

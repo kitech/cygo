@@ -28,6 +28,9 @@
 #elif defined(LIBGO_SYS_FreeBSD)
 # include <sys/event.h>
 # include <sys/time.h>
+#elif defined(LIBGO_SYS_Macos)
+# include <sys/event.h>
+# include <sys/time.h>
 #endif
 
 /* Mach-O needs weak_import for undefined symbols; ELF (Linux/Android/BSD)
@@ -97,6 +100,11 @@ gethostbyname2_r_t gethostbyname2_r_f = NULL;
 gethostbyaddr_r_t gethostbyaddr_r_f = NULL;
 epoll_wait_t epoll_wait_f = NULL;
 #elif defined(LIBGO_SYS_FreeBSD)
+#endif
+
+#if defined(LIBGO_SYS_Macos)
+kqueue_t kqueue_f = NULL;
+kevent_t kevent_f = NULL;
 #endif
 
 
@@ -1017,6 +1025,61 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds,
     assert(0);
 }
 
+#if defined(LIBGO_SYS_Macos)
+int kqueue(void)
+{
+    if (!kqueue_f) initHook();
+    return kqueue_f();
+}
+
+int kevent(int kq, const struct kevent *changelist, int nchanges,
+           struct kevent *eventlist, int nevents,
+           const struct timespec *timeout)
+{
+    if (!kevent_f) initHook();
+    if (!crn_in_procer()) {
+        return kevent_f(kq, changelist, nchanges, eventlist, nevents, timeout);
+    }
+
+    struct timespec ztv = {0, 0};
+    int rv = kevent_f(kq, changelist, nchanges, eventlist, nevents, &ztv);
+    if (rv != 0) { return rv; }
+
+    long nsu = 1000*1000*1000;
+    struct timespec bts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &bts);
+    long tons = bts.tv_nsec + ((long)bts.tv_sec)*nsu;
+    if (timeout != 0) {
+        tons += timeout->tv_nsec + ((long)timeout->tv_sec)*nsu;
+    }
+
+    while (1) {
+        int64_t fds[2];
+        int ytypes[2];
+        int n = 0;
+        fds[n] = kq;
+        ytypes[n] = YIELD_TYPE_READ;
+        n++;
+        if (timeout != 0) {
+            struct timespec nowts = {0};
+            clock_gettime(CLOCK_MONOTONIC, &nowts);
+            long nowns = nowts.tv_nsec + ((long)nowts.tv_sec)*nsu;
+            if (nowns >= tons) { return 0; }
+            fds[n] = tons - nowns;
+            ytypes[n] = YIELD_TYPE_NANOSLEEP;
+            n++;
+        }
+        crn_procer_yield_multi(YIELD_TYPE_PSELECT, n, fds, ytypes);
+        netpoller_cancelfiber(crn_fiber_getcur());
+
+        rv = kevent_f(kq, NULL, 0, eventlist, nevents, &ztv);
+        if (rv != 0) { return rv; }
+        if (timeout == 0) { continue; }
+    }
+    assert(1==2);
+}
+#endif
+
 unsigned int sleep(unsigned int seconds)
 {
     if (g_hooked_fncnt < 0) g_hooked_fncnt--;
@@ -1647,6 +1710,10 @@ static int doInitHook()
         ppoll_f = (ppoll_t)dlsym(RTLD_NEXT, "ppoll");
         select_f = (select_t)dlsym(RTLD_NEXT, "select");
         pselect_f = (pselect_t)dlsym(RTLD_NEXT, "pselect");
+#if defined(LIBGO_SYS_Macos)
+        kqueue_f = (kqueue_t)dlsym(RTLD_NEXT, "kqueue");
+        kevent_f = (kevent_t)dlsym(RTLD_NEXT, "kevent");
+#endif
         sleep_f = (sleep_t)dlsym(RTLD_NEXT, "sleep");
         usleep_f = (usleep_t)dlsym(RTLD_NEXT, "usleep");
         nanosleep_f = (nanosleep_t)dlsym(RTLD_NEXT, "nanosleep");
@@ -1849,6 +1916,8 @@ static void crn_rebind_libc_symbols(void)
         { "fclose", (void *)fclose, &orig_slot },
         { "readv", (void *)readv, &orig_slot },
         { "getaddrinfo", (void *)getaddrinfo, &orig_slot },
+        { "kqueue", (void *)kqueue, &orig_slot },
+        { "kevent", (void *)kevent, &orig_slot },
     };
 
     int rv = rebind_symbols_image(header, _dyld_get_image_vmaddr_slide(0),
