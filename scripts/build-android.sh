@@ -47,6 +47,7 @@ BUILD_DIR="$ROOT/$ARCH_DIR"
 STAGE="$BUILD_DIR/stage-include"
 STUB_LIB="$BUILD_DIR/stub-lib"
 CX_VENDOR=/home/me/aprog/cxvendor/vendor
+CX_VENDOR_ANDROID="$CX_VENDOR/android"
 NDK=/opt/android-ndk
 URCU_SRC="$ROOT/3rdparty/userspace-rcu"
 URCU_BUILD="$BUILD_DIR/urcu"
@@ -71,8 +72,8 @@ if [ "$1" = "64" ] && [ ! -e "$EXECINFO_LIB" ]; then
     echo "missing dependency: $EXECINFO_LIB" >&2
     exit 1
 fi
-if [ "$1" = "32" ] && [ ! -e "$CX_VENDOR/execinfo.c" ]; then
-    echo "missing dependency: $CX_VENDOR/execinfo.c" >&2
+if [ "$1" = "32" ] && [ ! -e "$CX_VENDOR_ANDROID/execinfo.c" ]; then
+    echo "missing dependency: $CX_VENDOR_ANDROID/execinfo.c" >&2
     exit 1
 fi
 
@@ -96,9 +97,9 @@ chmod +x "$URCU_CC"
 if [ "$1" = "32" ]; then
     EXECINFO_LIB="$BUILD_DIR/libandroid-execinfo.so"
     "$URCU_CC" -shared -fPIC -D_PATH_TMP='"/tmp/"' \
-        -I"$CX_VENDOR" \
+        -I"$CX_VENDOR_ANDROID" \
         -o "$EXECINFO_LIB" \
-        "$CX_VENDOR/execinfo.c" -ldl
+        "$CX_VENDOR_ANDROID/execinfo.c" -ldl
 fi
 
 if [ ! -f "$URCU_MARK" ]; then
@@ -125,7 +126,7 @@ cmake --fresh -S "$ROOT" -B "$BUILD_DIR" \
   -DANDROID_PLATFORM=android-24 \
   -DCMAKE_SHARED_LINKER_FLAGS="-L$STUB_LIB -Wl,-rpath-link,$VENDOR_LIB" \
   -DCMAKE_EXE_LINKER_FLAGS="-L$STUB_LIB -Wl,-rpath-link,$VENDOR_LIB" \
-  -DCMAKE_C_FLAGS="-I$CX_VENDOR" \
+  -DCMAKE_C_FLAGS="-I$CX_VENDOR -I$CX_VENDOR_ANDROID" \
   -DZIG_EXECUTABLE= \
   -DC3_EXECUTABLE= \
   -DLIBGC="$LIBGC" \

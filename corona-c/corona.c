@@ -55,7 +55,7 @@ static void crn_fault_altstack_install(void);
 
 // 初始可用 8K；最大可用 2M；总 VA = MAX + 2 页
 #define CRN_INIT_STACK_SIZE (2048*1024)
-#define CRN_MAX_STACK_SIZE  (4*1024*1024)
+#define CRN_MAX_STACK_SIZE  (3*1024*1024)
 // 每次 grow 至少下移这么多：给 GC signal frame（~4KB）和
 // BDWGC GC_clear_stack（~16KB）留出余量。实际值按页向上取整。
 #define CRN_STACK_GROW_STEP (32*1024)
@@ -2970,12 +2970,20 @@ static int crn_stats_snap_cb(uint64_t key, void* val, void* arg) {
     if (gr->stack_max_used_size > s->maxstk) {
         s->maxstk = gr->stack_max_used_size;
     }
+    
+    if ((gr->mcid < 0 || gr->mcid > 96) ||
+		(gr->id < 0) ||
+		(gr->pkreason < 0 || gr->pkreason > 96) ||
+		(gr->stksz > CRN_MAX_STACK_SIZE*2)) { 
+		// invalid
+		lwarn("invalid %d gr %d\n", gr->mcid, gr->id);
+	}
     return 0;
 }
 
 void crn_get_stats(crn_inner_stats* st) {
     corona* nr = gnr__;
-    st->version = -3; // -4, -5
+    st->versize = -sizeof(crn_inner_stats);
     st->hooked_fncnt = crn_hooked_fncnt();
     st->sigpipe_errcnt = nr->instats.sigpipe_errcnt;
     st->mch_totcnt = 3;
@@ -3030,6 +3038,7 @@ static int crn_fiber_snap_cb(uint64_t key, void* val, void* arg) {
     int idx = s->n++;
     if (s->out != nilptr && idx < s->cap) {
         crn_fiber_info* o = &s->out[idx];
+        o->versize = -sizeof(crn_fiber_info);
         o->id = gr->id;
         o->mcid = gr->mcid;
         o->state = cxatomic_getint((int*)&gr->state);
