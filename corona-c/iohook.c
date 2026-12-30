@@ -986,18 +986,14 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds,
 
         for (int i = 0; i < nfds; i++) {
             if (readfds != 0 && FD_ISSET(i, readfds)) {
-		if (!fd_is_nonblocking(i)) {
-		    fds[n] = i;
-		    ytypes[n] = YIELD_TYPE_READ;
-		    n ++; rdcnt ++;
-		}
+		fds[n] = i;
+		ytypes[n] = YIELD_TYPE_READ;
+		n ++; rdcnt ++;
             }
             if (writefds != 0 && FD_ISSET(i, writefds)) {
-		if (!fd_is_nonblocking(i)) {
-		    fds[n] = i;
-		    ytypes[n] = YIELD_TYPE_WRITE;
-		    n ++; wrcnt ++;
-		}
+		fds[n] = i;
+		ytypes[n] = YIELD_TYPE_WRITE;
+		n ++; wrcnt ++;
             }
             if (exceptfds != 0 && FD_ISSET(i, exceptfds)) {
                 etcnt ++;
@@ -1012,7 +1008,7 @@ int pselect(int nfds, fd_set *readfds, fd_set *writefds,
 		return 0;
 	    }
 
-	    fds[n] = timeout->tv_nsec + ((int64_t)timeout->tv_sec)*nsu;
+	    fds[n] = tons - nowns;
 	    ytypes[n] = YIELD_TYPE_NANOSLEEP;
 	    n++;
 	}
@@ -1559,6 +1555,24 @@ int ioctl$NOCANCEL(int fd, unsigned long int request, ...)
     void* arg = va_arg(va, void*);
     va_end(va);
     return ioctl(fd, request, arg);
+}
+int select$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
+                    fd_set *exceptfds, struct timeval *timeout)
+{
+    return select(nfds, readfds, writefds, exceptfds, timeout);
+}
+int pselect$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
+                     fd_set *exceptfds, const struct timespec *timeout,
+                     const sigset_t *sigmask)
+{
+    return pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask);
+}
+int pselect$DARWIN_EXTSN$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
+                                  fd_set *exceptfds,
+                                  const struct timespec *timeout,
+                                  const sigset_t *sigmask)
+{
+    return pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask);
 }
 #endif
 
@@ -2589,6 +2603,11 @@ static void crn_rebind_libc_symbols(void)
         { "gethostbyname2", (void *)gethostbyname2, &orig_slot },
         { "fcntl$NOCANCEL", (void *)fcntl$NOCANCEL, &orig_slot },
         { "ioctl$NOCANCEL", (void *)ioctl$NOCANCEL, &orig_slot },
+        { "select$DARWIN_EXTSN", (void *)select, &orig_slot },
+        { "pselect$DARWIN_EXTSN", (void *)pselect, &orig_slot },
+        { "select$NOCANCEL", (void *)select$NOCANCEL, &orig_slot },
+        { "pselect$NOCANCEL", (void *)pselect$NOCANCEL, &orig_slot },
+        { "pselect$DARWIN_EXTSN$NOCANCEL", (void *)pselect$DARWIN_EXTSN$NOCANCEL, &orig_slot },
     };
 
     int rv = rebind_symbols_image(header, _dyld_get_image_vmaddr_slide(0),
