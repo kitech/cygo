@@ -156,6 +156,7 @@ struct fiber {
     void* used_stkbottom;
     int used_stksz;  // = used_stkbottom - stack.sptr(stktop)
     void* nphead;    // netpoller 未决事件链头（npreg_hdr；单写者=本fiber的machine线程）
+    time_t createtime; // fiber 创建时间（epoch 秒）
 };
 
 // procer callbacks, impl in corona.c

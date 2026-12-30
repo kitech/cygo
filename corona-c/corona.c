@@ -426,6 +426,7 @@ fiber* crn_fiber_new(int id, coro_func fn, void* arg) {
     fiber* gr = (fiber*)crn_gc_malloc(sizeof(fiber));
     crn_set_finalizer(gr, fiber_finalizer);
     gr->id = id;
+    gr->createtime = time(0);
     gr->fnproc = fn;
     gr->arg = arg;
     gr->stack_grow_count = 0;
@@ -3036,6 +3037,7 @@ static int crn_fiber_snap_cb(uint64_t key, void* val, void* arg) {
         o->stksz = gr->stack.ssze;
         // crn_fiber_info.used_stksz 的语义是 high-water mark，用峰值
         o->used_stksz = gr->stack_max_used_size;
+        o->createtime = (int64_t)gr->createtime;
     }
     return 0;
 }

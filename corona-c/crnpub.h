@@ -27,6 +27,7 @@ typedef struct crn_fiber_info {
     int pkreason;      /* last yield type */
     size_t stksz;      /* total stack size */
     size_t used_stksz; /* stack high-water mark */
+    int64_t createtime; /* fiber creation time (epoch seconds) */
 } crn_fiber_info;
 
 /*
