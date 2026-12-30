@@ -58,9 +58,11 @@ static void netpoller_logcb(int severity, const char *msg) {
 }
 void netpoller_use_threads() {
 #if defined(_WIN32)
-    evthread_use_windows_threads();
+    int threv = evthread_use_windows_threads();
+    assert(threv == 0);
 #else
-    evthread_use_pthreads();
+    int threv = evthread_use_pthreads();
+    assert(threv == 0);
 #endif
     // or evthread_use_windows_threads()
     event_set_mem_functions(crn_gc_malloc, crn_gc_realloc, crn_gc_free);
@@ -207,16 +209,38 @@ EV_DATA_FREE_FN(evdata_free_timer_add_err)
 EV_DATA_FREE_FN(evdata_free_dns_claim0)
 EV_DATA_FREE_FN(evdata_free_dns_grgone)
 EV_DATA_FREE_FN(evdata_free_dns_done)
+EV_DATA_FREE_FN(evdata_free_finalize_cb)
 #undef EV_DATA_FREE_FN
 
 // drain 用：先 event_free（同步从 base 摘除，之后该事件不会再触发），
 // 再释放 evdata。DONE 条目的 evt 已被回调清空，只回收 evdata。
+// event_free_finalize 的回调：在 loop 线程、该 event 不再运行后执行。
+// arg 是 event_new 时挂的 evdata*；归还 event 引用，最后一个引用负责释放 evdata。
+static void np_ev_finalize_cb(struct event *evt, void *arg) {
+    evdata* d = (evdata*)arg;
+    (void)evt;
+    d->evt = nilptr;
+    if (crn_ref_dec(&d->refs)) { evdata_free_finalize_cb(d); }
+}
 static void np_ev_free_evdata(void* vd) {
     evdata* d = (evdata*)vd;
     int st = cxatomic_getint(&d->np.npstate);
     // DNS 的 event 引用由回调归还（cancel 之后回调仍会运行），这里只处理 I/O/timer。
     if (st == NPREG_DRAINING && d->evtyp != EV_DNS_RESOLV) {
-        if (d->evt != nilptr) { event_free(d->evt); d->evt = nilptr; }
+        if (d->evt != nilptr) {
+            struct event *evt = d->evt;
+            // 先归还 nphead 引用（2→1），再排 finalize：
+            // 否则 loop 线程的 finalize cb 可能先 dec（2→1），这里再 dec 命中 last 触发 abort。
+            bool last = crn_ref_dec(&d->refs);
+            CRN_REF_CHECK(!last);
+            if (event_free_finalize(0, evt, np_ev_finalize_cb) == 0) {
+                return;
+            }
+            event_free(evt);
+            d->evt = nilptr;
+            if (crn_ref_dec(&d->refs)) { evdata_free_drain_tail(d); }
+            return;
+        }
         if (crn_ref_dec(&d->refs)) { evdata_free_drain(d); return; }
     }
     if (crn_ref_dec(&d->refs)) { evdata_free_drain_tail(d); }
@@ -298,7 +322,7 @@ void netpoller_readfd(evutil_socket_t fd, int ytype, fiber* gr) {
     d->tv.tv_sec = 3;
     d->tv.tv_usec = 456000;
 
-    struct event* evt = event_new(np->loop, fd, EV_READ|EV_CLOSED, netpoller_evwatcher_cb, d);
+    struct event* evt = event_new(np->loop, fd, EV_READ|EV_CLOSED|EV_FINALIZE, netpoller_evwatcher_cb, d);
     d->evt = evt;
     // 登记必须先于武装(event_add)：零/纳秒级事件可能在 add 返回前就被
     // netpoller 线程触发，回调 claim 不到登记会静默丢唤醒
@@ -335,7 +359,7 @@ void netpoller_writefd(evutil_socket_t fd, int ytype, fiber* gr) {
     d->tv.tv_sec = 3;
     d->tv.tv_usec = 456000;
 
-    struct event* evt = event_new(np->loop, fd, EV_WRITE|EV_CLOSED, netpoller_evwatcher_cb, d);
+    struct event* evt = event_new(np->loop, fd, EV_WRITE|EV_CLOSED|EV_FINALIZE, netpoller_evwatcher_cb, d);
     d->evt = evt;
     // 登记必须先于武装：见 netpoller_readfd 同注
     crn_ref_inc(&d->refs); // event 引用：必须在武装前建立
@@ -367,7 +391,7 @@ void netpoller_timer(int64_t ns, int ytype, fiber* gr) {
     d->tv.tv_sec = ns/1000000000;
     d->tv.tv_usec = ns/1000 % 1000000;
 
-    struct event* tmer = evtimer_new(np->loop, netpoller_evwatcher_cb, d);
+    struct event* tmer = event_new(np->loop, -1, EV_FINALIZE, netpoller_evwatcher_cb, d);
     // struct event* tmer = event_new(np->loop, -1, 0, netpoller_evwatcher_cb, d);
     d->evt = tmer;
     // 登记必须先于武装：零纳秒定时器（sleep(0)/crn_sched 等）可能在
