@@ -105,6 +105,11 @@ epoll_wait_t epoll_wait_f = NULL;
 #if defined(LIBGO_SYS_Macos)
 kqueue_t kqueue_f = NULL;
 kevent_t kevent_f = NULL;
+kevent64_t kevent64_f = NULL;
+pread_t pread_f = NULL;
+pwrite_t pwrite_f = NULL;
+preadv_t preadv_f = NULL;
+pwritev_t pwritev_f = NULL;
 #endif
 
 
@@ -1080,6 +1085,176 @@ int kevent(int kq, const struct kevent *changelist, int nchanges,
 }
 #endif
 
+#if defined(LIBGO_SYS_Macos)
+int kevent64(int kq, const struct kevent64_s *changelist, int nchanges,
+             struct kevent64_s *eventlist, int nevents,
+             unsigned int flags, const struct timespec *timeout)
+{
+    if (!kevent64_f) initHook();
+    if (!crn_in_procer()) {
+        return kevent64_f(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+    }
+
+    struct timespec ztv = {0, 0};
+    int rv = kevent64_f(kq, changelist, nchanges, eventlist, nevents, flags, &ztv);
+    if (rv != 0) { return rv; }
+
+    long nsu = 1000*1000*1000;
+    struct timespec bts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &bts);
+    long tons = bts.tv_nsec + ((long)bts.tv_sec)*nsu;
+    if (timeout != 0) {
+        tons += timeout->tv_nsec + ((long)timeout->tv_sec)*nsu;
+    }
+
+    while (1) {
+        int64_t fds[2];
+        int ytypes[2];
+        int n = 0;
+        fds[n] = kq;
+        ytypes[n] = YIELD_TYPE_READ;
+        n++;
+        if (timeout != 0) {
+            struct timespec nowts = {0};
+            clock_gettime(CLOCK_MONOTONIC, &nowts);
+            long nowns = nowts.tv_nsec + ((long)nowts.tv_sec)*nsu;
+            if (nowns >= tons) { return 0; }
+            fds[n] = tons - nowns;
+            ytypes[n] = YIELD_TYPE_NANOSLEEP;
+            n++;
+        }
+        crn_procer_yield_multi(YIELD_TYPE_PSELECT, n, fds, ytypes);
+        netpoller_cancelfiber(crn_fiber_getcur());
+
+        rv = kevent64_f(kq, NULL, 0, eventlist, nevents, flags, &ztv);
+        if (rv != 0) { return rv; }
+        if (timeout == 0) { continue; }
+    }
+}
+
+ssize_t pread(int fd, void *buf, size_t count, off_t offset)
+{
+    if (!pread_f) initHook();
+    if (!crn_in_procer()) return pread_f(fd, buf, count, offset);
+
+    while (1) {
+        int beblk = crn_fd_would_blocking(fd, 0);
+        if (beblk < 0) { return beblk; }
+        if (beblk) {
+            crn_procer_yield(fd, YIELD_TYPE_READ);
+            continue;
+        }
+        ssize_t rv = pread_f(fd, buf, count, offset);
+        int eno = rv < 0 ? errno : 0;
+        if (rv >= 0 || (eno != EINPROGRESS && eno != EAGAIN)) { return rv; }
+    }
+}
+
+ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
+{
+    if (!pwrite_f) initHook();
+    if (!crn_in_procer()) return pwrite_f(fd, buf, count, offset);
+
+    while (1) {
+        int beblk = crn_fd_would_blocking(fd, 1);
+        if (beblk < 0) { return beblk; }
+        if (beblk) {
+            crn_procer_yield(fd, YIELD_TYPE_WRITE);
+            continue;
+        }
+        ssize_t rv = pwrite_f(fd, buf, count, offset);
+        int eno = rv < 0 ? errno : 0;
+        if (rv >= 0 || (eno != EINPROGRESS && eno != EAGAIN)) { return rv; }
+    }
+}
+
+ssize_t preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset)
+{
+    if (!preadv_f) initHook();
+    if (!crn_in_procer()) return preadv_f(fd, iov, iovcnt, offset);
+
+    while (1) {
+        int beblk = crn_fd_would_blocking(fd, 0);
+        if (beblk < 0) { return beblk; }
+        if (beblk) {
+            crn_procer_yield(fd, YIELD_TYPE_READ);
+            continue;
+        }
+        ssize_t rv = preadv_f(fd, iov, iovcnt, offset);
+        int eno = rv < 0 ? errno : 0;
+        if (rv >= 0 || (eno != EINPROGRESS && eno != EAGAIN)) { return rv; }
+    }
+}
+
+ssize_t pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset)
+{
+    if (!pwritev_f) initHook();
+    if (!crn_in_procer()) return pwritev_f(fd, iov, iovcnt, offset);
+
+    while (1) {
+        int beblk = crn_fd_would_blocking(fd, 1);
+        if (beblk < 0) { return beblk; }
+        if (beblk) {
+            crn_procer_yield(fd, YIELD_TYPE_WRITE);
+            continue;
+        }
+        ssize_t rv = pwritev_f(fd, iov, iovcnt, offset);
+        int eno = rv < 0 ? errno : 0;
+        if (rv >= 0 || (eno != EINPROGRESS && eno != EAGAIN)) { return rv; }
+    }
+}
+
+ssize_t read$NOCANCEL(int fd, void *buf, size_t count)
+{
+    return read(fd, buf, count);
+}
+ssize_t write$NOCANCEL(int fd, const void *buf, size_t count)
+{
+    return write(fd, buf, count);
+}
+ssize_t recv$NOCANCEL(int sockfd, void *buf, size_t len, int flags)
+{
+    return recv(sockfd, buf, len, flags);
+}
+ssize_t send$NOCANCEL(int sockfd, const void *buf, size_t len, int flags)
+{
+    return send(sockfd, buf, len, flags);
+}
+int accept$NOCANCEL(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
+{
+    return accept(sockfd, addr, addrlen);
+}
+int connect$NOCANCEL(int fd, const struct sockaddr *addr, socklen_t addrlen)
+{
+    return connect(fd, addr, addrlen);
+}
+int poll$NOCANCEL(struct pollfd fds[], nfds_t nfds, int timeout)
+{
+    return poll(fds, nfds, timeout);
+}
+int select$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
+                    fd_set *exceptfds, struct timeval *timeout)
+{
+    return select(nfds, readfds, writefds, exceptfds, timeout);
+}
+int pselect$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
+                     fd_set *exceptfds, const struct timespec *timeout,
+                     const sigset_t *sigmask)
+{
+    return pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask);
+}
+int kqueue$NOCANCEL(void)
+{
+    return kqueue();
+}
+int kevent$NOCANCEL(int kq, const struct kevent *changelist, int nchanges,
+                    struct kevent *eventlist, int nevents,
+                    const struct timespec *timeout)
+{
+    return kevent(kq, changelist, nchanges, eventlist, nevents, timeout);
+}
+#endif
+
 unsigned int sleep(unsigned int seconds)
 {
     if (g_hooked_fncnt < 0) g_hooked_fncnt--;
@@ -1713,6 +1888,11 @@ static int doInitHook()
 #if defined(LIBGO_SYS_Macos)
         kqueue_f = (kqueue_t)dlsym(RTLD_NEXT, "kqueue");
         kevent_f = (kevent_t)dlsym(RTLD_NEXT, "kevent");
+        kevent64_f = (kevent64_t)dlsym(RTLD_NEXT, "kevent64");
+        pread_f = (pread_t)dlsym(RTLD_NEXT, "pread");
+        pwrite_f = (pwrite_t)dlsym(RTLD_NEXT, "pwrite");
+        preadv_f = (preadv_t)dlsym(RTLD_NEXT, "preadv");
+        pwritev_f = (pwritev_t)dlsym(RTLD_NEXT, "pwritev");
 #endif
         sleep_f = (sleep_t)dlsym(RTLD_NEXT, "sleep");
         usleep_f = (usleep_t)dlsym(RTLD_NEXT, "usleep");
@@ -1918,6 +2098,22 @@ static void crn_rebind_libc_symbols(void)
         { "getaddrinfo", (void *)getaddrinfo, &orig_slot },
         { "kqueue", (void *)kqueue, &orig_slot },
         { "kevent", (void *)kevent, &orig_slot },
+        { "kevent64", (void *)kevent64, &orig_slot },
+        { "pread", (void *)pread, &orig_slot },
+        { "pwrite", (void *)pwrite, &orig_slot },
+        { "preadv", (void *)preadv, &orig_slot },
+        { "pwritev", (void *)pwritev, &orig_slot },
+        { "read$NOCANCEL", (void *)read$NOCANCEL, &orig_slot },
+        { "write$NOCANCEL", (void *)write$NOCANCEL, &orig_slot },
+        { "recv$NOCANCEL", (void *)recv$NOCANCEL, &orig_slot },
+        { "send$NOCANCEL", (void *)send$NOCANCEL, &orig_slot },
+        { "accept$NOCANCEL", (void *)accept$NOCANCEL, &orig_slot },
+        { "connect$NOCANCEL", (void *)connect$NOCANCEL, &orig_slot },
+        { "poll$NOCANCEL", (void *)poll$NOCANCEL, &orig_slot },
+        { "select$NOCANCEL", (void *)select$NOCANCEL, &orig_slot },
+        { "pselect$NOCANCEL", (void *)pselect$NOCANCEL, &orig_slot },
+        { "kqueue$NOCANCEL", (void *)kqueue$NOCANCEL, &orig_slot },
+        { "kevent$NOCANCEL", (void *)kevent$NOCANCEL, &orig_slot },
     };
 
     int rv = rebind_symbols_image(header, _dyld_get_image_vmaddr_slide(0),

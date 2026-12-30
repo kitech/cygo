@@ -131,6 +131,23 @@ typedef int (*kevent_t)(int kq, const struct kevent *changelist, int nchanges,
                         struct kevent *eventlist, int nevents,
                         const struct timespec *timeout);
 extern kevent_t kevent_f;
+
+typedef int (*kevent64_t)(int kq, const struct kevent64_s *changelist, int nchanges,
+                          struct kevent64_s *eventlist, int nevents,
+                          unsigned int flags, const struct timespec *timeout);
+extern kevent64_t kevent64_f;
+
+typedef ssize_t (*pread_t)(int fd, void *buf, size_t count, off_t offset);
+extern pread_t pread_f;
+
+typedef ssize_t (*pwrite_t)(int fd, const void *buf, size_t count, off_t offset);
+extern pwrite_t pwrite_f;
+
+typedef ssize_t (*preadv_t)(int fd, const struct iovec *iov, int iovcnt, off_t offset);
+extern preadv_t preadv_f;
+
+typedef ssize_t (*pwritev_t)(int fd, const struct iovec *iov, int iovcnt, off_t offset);
+extern pwritev_t pwritev_f;
 #endif
 
 typedef int(*accept_t)(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
