@@ -1512,6 +1512,44 @@ int nanosleep$NOCANCEL(const struct timespec *req, struct timespec *rem)
 {
     return nanosleep(req, rem);
 }
+int fcntl$NOCANCEL(int fd, int cmd, ...)
+{
+    va_list va;
+    va_start(va, cmd);
+    switch (cmd) {
+        case F_DUPFD:
+        case F_DUPFD_CLOEXEC:
+        case F_SETFD:
+        case F_SETOWN:
+        case F_SETFL:
+            {
+                int arg = va_arg(va, int);
+                va_end(va);
+                return fcntl(fd, cmd, arg);
+            }
+        case F_GETLK:
+        case F_SETLK:
+        case F_SETLKW:
+            {
+                struct flock* arg = va_arg(va, struct flock*);
+                va_end(va);
+                return fcntl(fd, cmd, arg);
+            }
+        default:
+            {
+                va_end(va);
+                return fcntl(fd, cmd);
+            }
+    }
+}
+int ioctl$NOCANCEL(int fd, unsigned long int request, ...)
+{
+    va_list va;
+    va_start(va, request);
+    void* arg = va_arg(va, void*);
+    va_end(va);
+    return ioctl(fd, request, arg);
+}
 #endif
 
 #if defined(LIBGO_SYS_Macos)
@@ -2539,6 +2577,8 @@ static void crn_rebind_libc_symbols(void)
         { "nanosleep$NOCANCEL", (void *)nanosleep$NOCANCEL, &orig_slot },
         { "gethostbyname", (void *)gethostbyname, &orig_slot },
         { "gethostbyname2", (void *)gethostbyname2, &orig_slot },
+        { "fcntl$NOCANCEL", (void *)fcntl$NOCANCEL, &orig_slot },
+        { "ioctl$NOCANCEL", (void *)ioctl$NOCANCEL, &orig_slot },
     };
 
     int rv = rebind_symbols_image(header, _dyld_get_image_vmaddr_slide(0),
