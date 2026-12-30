@@ -255,6 +255,23 @@ static int crn_fd_would_blocking(int fd, int iswr) {
         return 0;
     }
 
+    if (fd >= FD_SETSIZE) {
+        if (!poll_f) initHook();
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = iswr ? POLLOUT : POLLIN;
+        pfd.revents = 0;
+        int pr = poll_f(&pfd, 1, 0);
+        if (pr < 0) {
+            perror("poll error");
+            return -1;
+        }
+        if (pr == 0) {
+            return 1;
+        }
+        return 0;
+    }
+
     // Clear the file descriptor set
     FD_ZERO(&read_fds);
     // Add stdin to the set
@@ -1143,6 +1160,7 @@ int kevent64(int kq, const struct kevent64_s *changelist, int nchanges,
 ssize_t pread(int fd, void *buf, size_t count, off_t offset)
 {
     if (!pread_f) initHook();
+    if (!pread_f) { errno = ENOSYS; return -1; }
     if (!crn_in_procer()) return pread_f(fd, buf, count, offset);
 
     while (1) {
@@ -1153,14 +1171,19 @@ ssize_t pread(int fd, void *buf, size_t count, off_t offset)
             continue;
         }
         ssize_t rv = pread_f(fd, buf, count, offset);
-        int eno = rv < 0 ? errno : 0;
-        if (rv >= 0 || (eno != EINPROGRESS && eno != EAGAIN)) { return rv; }
+        if (rv >= 0) { return rv; }
+        int eno = errno;
+        if (eno != EINPROGRESS && eno != EAGAIN && eno != EWOULDBLOCK) {
+            return rv;
+        }
+        crn_procer_yield(fd, YIELD_TYPE_READ);
     }
 }
 
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
 {
     if (!pwrite_f) initHook();
+    if (!pwrite_f) { errno = ENOSYS; return -1; }
     if (!crn_in_procer()) return pwrite_f(fd, buf, count, offset);
 
     while (1) {
@@ -1171,8 +1194,12 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
             continue;
         }
         ssize_t rv = pwrite_f(fd, buf, count, offset);
-        int eno = rv < 0 ? errno : 0;
-        if (rv >= 0 || (eno != EINPROGRESS && eno != EAGAIN)) { return rv; }
+        if (rv >= 0) { return rv; }
+        int eno = errno;
+        if (eno != EINPROGRESS && eno != EAGAIN && eno != EWOULDBLOCK) {
+            return rv;
+        }
+        crn_procer_yield(fd, YIELD_TYPE_WRITE);
     }
 }
 
@@ -1488,6 +1515,15 @@ int open$NOCANCEL(const char *pathname, int flags, ...)
     va_end(ap);
     return open(pathname, flags, mode);
 }
+int openat$NOCANCEL(int dirfd, const char *pathname, int flags, ...)
+{
+    va_list ap;
+    mode_t mode;
+    va_start(ap, flags);
+    mode = va_arg(ap, int);
+    va_end(ap);
+    return openat(dirfd, pathname, flags, mode);
+}
 int close$NOCANCEL(int fd)
 {
     return close(fd);
@@ -1573,6 +1609,15 @@ int pselect$DARWIN_EXTSN$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
                                   const sigset_t *sigmask)
 {
     return pselect(nfds, readfds, writefds, exceptfds, timeout, sigmask);
+}
+int select$DARWIN_EXTSN$NOCANCEL(int nfds, fd_set *readfds, fd_set *writefds,
+                                 fd_set *exceptfds, struct timeval *timeout)
+{
+    return select(nfds, readfds, writefds, exceptfds, timeout);
+}
+int sigsuspend$NOCANCEL(const sigset_t *sigmask)
+{
+    return sigsuspend(sigmask);
 }
 #endif
 
@@ -1930,8 +1975,9 @@ int fcntl(int __fd, int __cmd, ...)
 #endif
         default:
             {
+                void* arg = va_arg(va, void*);
                 va_end(va);
-                return fcntl_f(__fd, __cmd);
+                return fcntl_f(__fd, __cmd, arg);
             }
     }
     assert(1==2);
@@ -1960,7 +2006,14 @@ int ioctl(int fd, unsigned long int request, ...)
 
     va_list va;
     va_start(va, request);
+#if defined(LIBGO_SYS_Macos)
+    void* arg = NULL;
+    if (IOCPARM_LEN(request) != 0) {
+        arg = va_arg(va, void*);
+    }
+#else
     void* arg = va_arg(va, void*);
+#endif
     va_end(va);
 
     if (FIONBIO == request) {
@@ -2605,6 +2658,9 @@ static void crn_rebind_libc_symbols(void)
         { "ioctl$NOCANCEL", (void *)ioctl$NOCANCEL, &orig_slot },
         { "select$DARWIN_EXTSN", (void *)select, &orig_slot },
         { "pselect$DARWIN_EXTSN", (void *)pselect, &orig_slot },
+        { "select$DARWIN_EXTSN$NOCANCEL", (void *)select$DARWIN_EXTSN$NOCANCEL, &orig_slot },
+        { "sigsuspend$NOCANCEL", (void *)sigsuspend$NOCANCEL, &orig_slot },
+        { "openat$NOCANCEL", (void *)openat$NOCANCEL, &orig_slot },
         { "select$NOCANCEL", (void *)select$NOCANCEL, &orig_slot },
         { "pselect$NOCANCEL", (void *)pselect$NOCANCEL, &orig_slot },
         { "pselect$DARWIN_EXTSN$NOCANCEL", (void *)pselect$DARWIN_EXTSN$NOCANCEL, &orig_slot },
