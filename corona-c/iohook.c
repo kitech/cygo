@@ -1663,6 +1663,7 @@ static int doInitHook()
         open_f = (open_t)dlsym(RTLD_NEXT, "open");
         open64_f = (open_t)dlsym(RTLD_NEXT, "open64");
         creat_f = (creat_t)dlsym(RTLD_NEXT, "creat");
+        openat_f = (openat_t)dlsym(RTLD_NEXT, "openat");
         fdopen_f = (fdopen_t)dlsym(RTLD_NEXT, "fdopen");
         eventfd_f = (eventfd_t)dlsym(RTLD_NEXT, "eventfd");
         pmutex_lock_f = (pmutex_lock_t)dlsym(RTLD_NEXT, "pthread_mutex_lock");
@@ -1837,6 +1838,17 @@ static void crn_rebind_libc_symbols(void)
         { "setsockopt", (void *)setsockopt, &orig_slot },
         { "dup", (void *)dup, &orig_slot },
         { "dup2", (void *)dup2, &orig_slot },
+        { "socket", (void *)socket, &orig_slot },
+        { "socketpair", (void *)socketpair, &orig_slot },
+        { "connect", (void *)connect, &orig_slot },
+        { "pipe", (void *)pipe, &orig_slot },
+        { "open", (void *)open, &orig_slot },
+        { "creat", (void *)creat, &orig_slot },
+        { "openat", (void *)openat, &orig_slot },
+        { "fopen", (void *)fopen, &orig_slot },
+        { "fclose", (void *)fclose, &orig_slot },
+        { "readv", (void *)readv, &orig_slot },
+        { "getaddrinfo", (void *)getaddrinfo, &orig_slot },
     };
 
     int rv = rebind_symbols_image(header, _dyld_get_image_vmaddr_slide(0),
