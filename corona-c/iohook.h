@@ -45,6 +45,7 @@
 #endif
 #if defined(LIBGO_SYS_Macos)
 #include <sys/event.h>
+#include <ifaddrs.h>
 #endif
 
 typedef int (*pipe_t)(int pipefd[2]);
@@ -148,6 +149,71 @@ extern preadv_t preadv_f;
 
 typedef ssize_t (*pwritev_t)(int fd, const struct iovec *iov, int iovcnt, off_t offset);
 extern pwritev_t pwritev_f;
+
+struct crn_kevent_qos_s {
+    uint64_t ident;
+    int16_t filter;
+    uint16_t flags;
+    int32_t qos;
+    uint64_t udata;
+    uint32_t fflags;
+    uint32_t xflags;
+    int64_t data;
+    uint64_t ext[4];
+};
+
+typedef int (*kevent_qos_t)(int kq, const struct crn_kevent_qos_s *changelist,
+                            int nchanges, struct crn_kevent_qos_s *eventlist,
+                            int nevents, void *data_out, size_t *data_available,
+                            unsigned int flags);
+extern kevent_qos_t kevent_qos_f;
+
+typedef int (*kevent_id_t)(uint64_t id, const struct crn_kevent_qos_s *changelist,
+                           int nchanges, struct crn_kevent_qos_s *eventlist,
+                           int nevents, void *data_out, size_t *data_available,
+                           unsigned int flags);
+extern kevent_id_t kevent_id_f;
+
+#if !defined(__MAC_OS_X_VERSION_MAX_ALLOWED) || __MAC_OS_X_VERSION_MAX_ALLOWED < 101100
+typedef struct crn_sa_endpoints {
+    unsigned int sae_srcif;
+    const struct sockaddr *sae_srcaddr;
+    socklen_t sae_srcaddrlen;
+    const struct sockaddr *sae_dstaddr;
+    socklen_t sae_dstaddrlen;
+} sa_endpoints_t;
+typedef uint32_t sae_associd_t;
+typedef uint32_t sae_connid_t;
+#endif
+
+typedef int (*connectx_t)(int socket, const sa_endpoints_t *endpoints,
+                          sae_associd_t associd, unsigned int flags,
+                          const struct iovec *iov, unsigned int iovcnt,
+                          size_t *len, sae_connid_t *connid);
+extern connectx_t connectx_f;
+
+struct sf_hdtr;
+typedef int (*sendfile_t)(int fd, int s, off_t offset, off_t *len,
+                          struct sf_hdtr *hdtr, int flags);
+extern sendfile_t sendfile_f;
+
+typedef int (*bind_t)(int fd, const struct sockaddr *addr, socklen_t addrlen);
+extern bind_t bind_f;
+
+typedef int (*listen_t)(int fd, int backlog);
+extern listen_t listen_f;
+
+typedef int (*shutdown_t)(int fd, int how);
+extern shutdown_t shutdown_f;
+
+typedef int (*getsockname_t)(int fd, struct sockaddr *addr, socklen_t *len);
+extern getsockname_t getsockname_f;
+
+typedef int (*getpeername_t)(int fd, struct sockaddr *addr, socklen_t *len);
+extern getpeername_t getpeername_f;
+
+typedef int (*getifaddrs_t)(struct ifaddrs **ifap);
+extern getifaddrs_t getifaddrs_f;
 #endif
 
 typedef int(*accept_t)(int sockfd, struct sockaddr *addr, socklen_t *addrlen);

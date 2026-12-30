@@ -110,6 +110,16 @@ pread_t pread_f = NULL;
 pwrite_t pwrite_f = NULL;
 preadv_t preadv_f = NULL;
 pwritev_t pwritev_f = NULL;
+kevent_qos_t kevent_qos_f = NULL;
+kevent_id_t kevent_id_f = NULL;
+connectx_t connectx_f = NULL;
+sendfile_t sendfile_f = NULL;
+bind_t bind_f = NULL;
+listen_t listen_f = NULL;
+shutdown_t shutdown_f = NULL;
+getsockname_t getsockname_f = NULL;
+getpeername_t getpeername_f = NULL;
+getifaddrs_t getifaddrs_f = NULL;
 #endif
 
 
@@ -1255,6 +1265,253 @@ int kevent$NOCANCEL(int kq, const struct kevent *changelist, int nchanges,
 }
 #endif
 
+#if defined(LIBGO_SYS_Macos)
+#define CRN_KEVENT_FLAG_IMMEDIATE    0x000001u
+#define CRN_KEVENT_FLAG_ERROR_EVENTS 0x000002u
+
+/* kevent_qos/kevent_id 仅在内核私有头 <sys/event_private.h> 中声明，
+ * 这里用自定 ABI 等价结构体 + dlsym，不依赖 SDK 版本；运行期无符号返回 ENOSYS。 */
+int kevent_qos(int kq, const struct crn_kevent_qos_s *changelist, int nchanges,
+               struct crn_kevent_qos_s *eventlist, int nevents,
+               void *data_out, size_t *data_available, unsigned int flags)
+{
+    if (!kevent_qos_f) initHook();
+    if (!kevent_qos_f) { errno = ENOSYS; return -1; }
+    if (!crn_in_procer()) {
+        return kevent_qos_f(kq, changelist, nchanges, eventlist, nevents,
+                            data_out, data_available, flags);
+    }
+    /* WORKQ/WORKLOOP/STACK_DATA 等扩展 flags 或 machport 接收缓冲不做协程改写 */
+    if ((flags & ~CRN_KEVENT_FLAG_ERROR_EVENTS) != 0 ||
+        data_out != NULL || data_available != NULL) {
+        return kevent_qos_f(kq, changelist, nchanges, eventlist, nevents,
+                            data_out, data_available, flags);
+    }
+
+    int rv = kevent_qos_f(kq, changelist, nchanges, eventlist, nevents,
+                          data_out, data_available,
+                          flags | CRN_KEVENT_FLAG_IMMEDIATE);
+    if (rv != 0) { return rv; }
+
+    while (1) {
+        int64_t fds[1] = { kq };
+        int ytypes[1] = { YIELD_TYPE_READ };
+        crn_procer_yield_multi(YIELD_TYPE_PSELECT, 1, fds, ytypes);
+        netpoller_cancelfiber(crn_fiber_getcur());
+
+        rv = kevent_qos_f(kq, NULL, 0, eventlist, nevents,
+                          data_out, data_available,
+                          flags | CRN_KEVENT_FLAG_IMMEDIATE);
+        if (rv != 0) { return rv; }
+    }
+}
+
+int kevent_id(uint64_t id, const struct crn_kevent_qos_s *changelist, int nchanges,
+              struct crn_kevent_qos_s *eventlist, int nevents,
+              void *data_out, size_t *data_available, unsigned int flags)
+{
+    if (!kevent_id_f) initHook();
+    if (!kevent_id_f) { errno = ENOSYS; return -1; }
+    return kevent_id_f(id, changelist, nchanges, eventlist, nevents,
+                       data_out, data_available, flags);
+}
+
+int connectx(int fd, const sa_endpoints_t *endpoints, sae_associd_t associd,
+             unsigned int flags, const struct iovec *iov, unsigned int iovcnt,
+             size_t *len, sae_connid_t *connid)
+{
+    if (!connectx_f) initHook();
+    if (!connectx_f) { errno = ENOSYS; return -1; }
+    if (!crn_in_procer()) {
+        return connectx_f(fd, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+    /* 仅改写纯 connect 语义；带 TFO/flags/发送数据或非阻塞 fd 一律透传 */
+    if (flags != 0 || iov != NULL || iovcnt != 0 || fd_is_nonblocking(fd)) {
+        return connectx_f(fd, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    fd_set_nonblocking(fd, true);
+    for (int i = 0;; i++) {
+        int rv = connectx_f(fd, endpoints, associd, flags, iov, iovcnt, len, connid);
+        int eno = rv < 0 ? errno : 0;
+        if (rv >= 0) {
+            fd_set_nonblocking(fd, false);
+            return rv;
+        }
+        if (eno != EINPROGRESS && eno != EALREADY && eno != EWOULDBLOCK) {
+            fd_set_nonblocking(fd, false);
+            return rv;
+        }
+        int soerr = crn_socket_geterr(fd);
+        if (soerr != 0) {
+            fd_set_nonblocking(fd, false);
+            errno = soerr;
+            return -1;
+        }
+        crn_procer_yield(fd, YIELD_TYPE_CONNECT);
+    }
+}
+#endif
+
+#if defined(LIBGO_SYS_Macos)
+int sendfile(int fd, int s, off_t offset, off_t *len,
+             struct sf_hdtr *hdtr, int flags)
+{
+    if (!sendfile_f) initHook();
+    if (!sendfile_f) { errno = ENOSYS; return -1; }
+    /* 带 headers/trailers 时重试会重复发送，透传；len==NULL 非法也透传 */
+    if (!crn_in_procer() || hdtr != NULL || len == NULL ||
+        fd_is_nonblocking(s)) {
+        return sendfile_f(fd, s, offset, len, hdtr, flags);
+    }
+
+    off_t total = *len;
+    off_t sent = 0;
+    fd_set_nonblocking(s, true);
+    while (sent < total) {
+        off_t len2 = total - sent;
+        int rv = sendfile_f(fd, s, offset + sent, &len2, hdtr, flags);
+        int eno = rv < 0 ? errno : 0;
+        sent += len2;
+        if (rv == 0) {
+            *len = sent;
+            fd_set_nonblocking(s, false);
+            return 0;
+        }
+        if (eno == EINTR) {
+            continue;
+        }
+        if (eno != EAGAIN && eno != EWOULDBLOCK) {
+            *len = sent;
+            fd_set_nonblocking(s, false);
+            errno = eno;
+            return -1;
+        }
+        *len = sent;
+        crn_procer_yield(s, YIELD_TYPE_WRITE);
+    }
+    *len = sent;
+    fd_set_nonblocking(s, false);
+    return 0;
+}
+
+int bind(int fd, const struct sockaddr *addr, socklen_t addrlen)
+{
+    if (!bind_f) initHook();
+    if (!bind_f) { errno = ENOSYS; return -1; }
+    return bind_f(fd, addr, addrlen);
+}
+
+int listen(int fd, int backlog)
+{
+    if (!listen_f) initHook();
+    if (!listen_f) { errno = ENOSYS; return -1; }
+    return listen_f(fd, backlog);
+}
+
+int shutdown(int fd, int how)
+{
+    if (!shutdown_f) initHook();
+    if (!shutdown_f) { errno = ENOSYS; return -1; }
+    return shutdown_f(fd, how);
+}
+
+int getsockname(int fd, struct sockaddr *addr, socklen_t *len)
+{
+    if (!getsockname_f) initHook();
+    if (!getsockname_f) { errno = ENOSYS; return -1; }
+    return getsockname_f(fd, addr, len);
+}
+
+int getpeername(int fd, struct sockaddr *addr, socklen_t *len)
+{
+    if (!getpeername_f) initHook();
+    if (!getpeername_f) { errno = ENOSYS; return -1; }
+    return getpeername_f(fd, addr, len);
+}
+
+int getifaddrs(struct ifaddrs **ifap)
+{
+    if (!getifaddrs_f) initHook();
+    if (!getifaddrs_f) { errno = ENOSYS; return -1; }
+    return getifaddrs_f(ifap);
+}
+
+ssize_t readv$NOCANCEL(int fd, const struct iovec *iov, int iovcnt)
+{
+    return readv(fd, iov, iovcnt);
+}
+ssize_t writev$NOCANCEL(int fd, const struct iovec *iov, int iovcnt)
+{
+    return writev(fd, iov, iovcnt);
+}
+ssize_t recvfrom$NOCANCEL(int sockfd, void *buf, size_t len, int flags,
+                          struct sockaddr *src_addr, socklen_t *addrlen)
+{
+    return recvfrom(sockfd, buf, len, flags, src_addr, addrlen);
+}
+ssize_t recvmsg$NOCANCEL(int sockfd, struct msghdr *msg, int flags)
+{
+    return recvmsg(sockfd, msg, flags);
+}
+ssize_t sendto$NOCANCEL(int sockfd, const void *buf, size_t len, int flags,
+                        const struct sockaddr *dest_addr, socklen_t addrlen)
+{
+    return sendto(sockfd, buf, len, flags, dest_addr, addrlen);
+}
+ssize_t sendmsg$NOCANCEL(int sockfd, const struct msghdr *msg, int flags)
+{
+    return sendmsg(sockfd, msg, flags);
+}
+int socket$NOCANCEL(int domain, int type, int protocol)
+{
+    return socket(domain, type, protocol);
+}
+int socketpair$NOCANCEL(int domain, int type, int protocol, int sv[2])
+{
+    return socketpair(domain, type, protocol, sv);
+}
+int open$NOCANCEL(const char *pathname, int flags, ...)
+{
+    va_list ap;
+    mode_t mode;
+    va_start(ap, flags);
+    mode = va_arg(ap, int);
+    va_end(ap);
+    return open(pathname, flags, mode);
+}
+int close$NOCANCEL(int fd)
+{
+    return close(fd);
+}
+int dup$NOCANCEL(int oldfd)
+{
+    return dup(oldfd);
+}
+int dup2$NOCANCEL(int oldfd, int newfd)
+{
+    return dup2(oldfd, newfd);
+}
+int kevent64$NOCANCEL(int kq, const struct kevent64_s *changelist, int nchanges,
+                      struct kevent64_s *eventlist, int nevents,
+                      unsigned int flags, const struct timespec *timeout)
+{
+    return kevent64(kq, changelist, nchanges, eventlist, nevents, flags, timeout);
+}
+ssize_t pread$NOCANCEL(int fd, void *buf, size_t count, off_t offset)
+{
+    return pread(fd, buf, count, offset);
+}
+ssize_t pwrite$NOCANCEL(int fd, const void *buf, size_t count, off_t offset)
+{
+    return pwrite(fd, buf, count, offset);
+}
+int nanosleep$NOCANCEL(const struct timespec *req, struct timespec *rem)
+{
+    return nanosleep(req, rem);
+}
+#endif
+
 unsigned int sleep(unsigned int seconds)
 {
     if (g_hooked_fncnt < 0) g_hooked_fncnt--;
@@ -1893,6 +2150,16 @@ static int doInitHook()
         pwrite_f = (pwrite_t)dlsym(RTLD_NEXT, "pwrite");
         preadv_f = (preadv_t)dlsym(RTLD_NEXT, "preadv");
         pwritev_f = (pwritev_t)dlsym(RTLD_NEXT, "pwritev");
+        kevent_qos_f = (kevent_qos_t)dlsym(RTLD_NEXT, "kevent_qos");
+        kevent_id_f = (kevent_id_t)dlsym(RTLD_NEXT, "kevent_id");
+        connectx_f = (connectx_t)dlsym(RTLD_NEXT, "connectx");
+        sendfile_f = (sendfile_t)dlsym(RTLD_NEXT, "sendfile");
+        bind_f = (bind_t)dlsym(RTLD_NEXT, "bind");
+        listen_f = (listen_t)dlsym(RTLD_NEXT, "listen");
+        shutdown_f = (shutdown_t)dlsym(RTLD_NEXT, "shutdown");
+        getsockname_f = (getsockname_t)dlsym(RTLD_NEXT, "getsockname");
+        getpeername_f = (getpeername_t)dlsym(RTLD_NEXT, "getpeername");
+        getifaddrs_f = (getifaddrs_t)dlsym(RTLD_NEXT, "getifaddrs");
 #endif
         sleep_f = (sleep_t)dlsym(RTLD_NEXT, "sleep");
         usleep_f = (usleep_t)dlsym(RTLD_NEXT, "usleep");
@@ -2114,6 +2381,32 @@ static void crn_rebind_libc_symbols(void)
         { "pselect$NOCANCEL", (void *)pselect$NOCANCEL, &orig_slot },
         { "kqueue$NOCANCEL", (void *)kqueue$NOCANCEL, &orig_slot },
         { "kevent$NOCANCEL", (void *)kevent$NOCANCEL, &orig_slot },
+        { "kevent_qos", (void *)kevent_qos, &orig_slot },
+        { "kevent_id", (void *)kevent_id, &orig_slot },
+        { "connectx", (void *)connectx, &orig_slot },
+        { "sendfile", (void *)sendfile, &orig_slot },
+        { "bind", (void *)bind, &orig_slot },
+        { "listen", (void *)listen, &orig_slot },
+        { "shutdown", (void *)shutdown, &orig_slot },
+        { "getsockname", (void *)getsockname, &orig_slot },
+        { "getpeername", (void *)getpeername, &orig_slot },
+        { "getifaddrs", (void *)getifaddrs, &orig_slot },
+        { "readv$NOCANCEL", (void *)readv$NOCANCEL, &orig_slot },
+        { "writev$NOCANCEL", (void *)writev$NOCANCEL, &orig_slot },
+        { "recvfrom$NOCANCEL", (void *)recvfrom$NOCANCEL, &orig_slot },
+        { "recvmsg$NOCANCEL", (void *)recvmsg$NOCANCEL, &orig_slot },
+        { "sendto$NOCANCEL", (void *)sendto$NOCANCEL, &orig_slot },
+        { "sendmsg$NOCANCEL", (void *)sendmsg$NOCANCEL, &orig_slot },
+        { "socket$NOCANCEL", (void *)socket$NOCANCEL, &orig_slot },
+        { "socketpair$NOCANCEL", (void *)socketpair$NOCANCEL, &orig_slot },
+        { "open$NOCANCEL", (void *)open$NOCANCEL, &orig_slot },
+        { "close$NOCANCEL", (void *)close$NOCANCEL, &orig_slot },
+        { "dup$NOCANCEL", (void *)dup$NOCANCEL, &orig_slot },
+        { "dup2$NOCANCEL", (void *)dup2$NOCANCEL, &orig_slot },
+        { "kevent64$NOCANCEL", (void *)kevent64$NOCANCEL, &orig_slot },
+        { "pread$NOCANCEL", (void *)pread$NOCANCEL, &orig_slot },
+        { "pwrite$NOCANCEL", (void *)pwrite$NOCANCEL, &orig_slot },
+        { "nanosleep$NOCANCEL", (void *)nanosleep$NOCANCEL, &orig_slot },
     };
 
     int rv = rebind_symbols_image(header, _dyld_get_image_vmaddr_slide(0),
