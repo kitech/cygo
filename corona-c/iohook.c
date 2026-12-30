@@ -1183,6 +1183,7 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset)
 ssize_t preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset)
 {
     if (!preadv_f) initHook();
+    if (!preadv_f) { errno = ENOSYS; return -1; }
     if (!crn_in_procer()) return preadv_f(fd, iov, iovcnt, offset);
 
     while (1) {
@@ -1193,14 +1194,19 @@ ssize_t preadv(int fd, const struct iovec *iov, int iovcnt, off_t offset)
             continue;
         }
         ssize_t rv = preadv_f(fd, iov, iovcnt, offset);
-        int eno = rv < 0 ? errno : 0;
-        if (rv >= 0 || (eno != EINPROGRESS && eno != EAGAIN)) { return rv; }
+        if (rv >= 0) { return rv; }
+        int eno = errno;
+        if (eno != EINPROGRESS && eno != EAGAIN && eno != EWOULDBLOCK) {
+            return rv;
+        }
+        crn_procer_yield(fd, YIELD_TYPE_READ);
     }
 }
 
 ssize_t pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset)
 {
     if (!pwritev_f) initHook();
+    if (!pwritev_f) { errno = ENOSYS; return -1; }
     if (!crn_in_procer()) return pwritev_f(fd, iov, iovcnt, offset);
 
     while (1) {
@@ -1211,8 +1217,12 @@ ssize_t pwritev(int fd, const struct iovec *iov, int iovcnt, off_t offset)
             continue;
         }
         ssize_t rv = pwritev_f(fd, iov, iovcnt, offset);
-        int eno = rv < 0 ? errno : 0;
-        if (rv >= 0 || (eno != EINPROGRESS && eno != EAGAIN)) { return rv; }
+        if (rv >= 0) { return rv; }
+        int eno = errno;
+        if (eno != EINPROGRESS && eno != EAGAIN && eno != EWOULDBLOCK) {
+            return rv;
+        }
+        crn_procer_yield(fd, YIELD_TYPE_WRITE);
     }
 }
 
