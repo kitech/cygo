@@ -182,12 +182,32 @@ evdata* evdata_new(int evtyp, void* data) {
     return d;
 }
 void evdata_free(evdata* d) {
+    CRN_REF_CHECK(cxatomic_getu32(&d->refs.value) == 0);
+    CRN_REF_CHECK(d->evt == nilptr);
     // crn_raw_free(d);
     // 该 evdata 可能仍被并发回调/drain 触碰（npstate 读改写）。恢复显式
     // 回收；回归若出现 loop 线程写已复用内存，说明 npreg 归属仍有缺口，
     // 修归属而不是再注释掉。
     crn_gc_free(d);
 }
+
+// 每个释放点一个独立 noinline 函数：崩溃/断点时调用栈带出释放来源；
+// 尾部空 asm 阻止尾调用优化消去来源帧。
+#define EV_DATA_FREE_FN(name) \
+    static __attribute__((noinline)) void name(evdata* d) { \
+        evdata_free(d); \
+        __asm__ __volatile__("" : : "r"(d) : "memory"); \
+    }
+EV_DATA_FREE_FN(evdata_free_drain)
+EV_DATA_FREE_FN(evdata_free_drain_tail)
+EV_DATA_FREE_FN(evdata_free_evwatcher_cb)
+EV_DATA_FREE_FN(evdata_free_readfd_add_err)
+EV_DATA_FREE_FN(evdata_free_writefd_add_err)
+EV_DATA_FREE_FN(evdata_free_timer_add_err)
+EV_DATA_FREE_FN(evdata_free_dns_claim0)
+EV_DATA_FREE_FN(evdata_free_dns_grgone)
+EV_DATA_FREE_FN(evdata_free_dns_done)
+#undef EV_DATA_FREE_FN
 
 // drain 用：先 event_free（同步从 base 摘除，之后该事件不会再触发），
 // 再释放 evdata。DONE 条目的 evt 已被回调清空，只回收 evdata。
@@ -197,9 +217,9 @@ static void np_ev_free_evdata(void* vd) {
     // DNS 的 event 引用由回调归还（cancel 之后回调仍会运行），这里只处理 I/O/timer。
     if (st == NPREG_DRAINING && d->evtyp != EV_DNS_RESOLV) {
         if (d->evt != nilptr) { event_free(d->evt); d->evt = nilptr; }
-        if (crn_ref_dec(&d->refs)) { evdata_free(d); return; }
+        if (crn_ref_dec(&d->refs)) { evdata_free_drain(d); return; }
     }
-    if (crn_ref_dec(&d->refs)) { evdata_free(d); }
+    if (crn_ref_dec(&d->refs)) { evdata_free_drain_tail(d); }
 }
 // 取消该 fiber 的全部未决事件：crn_fiber_destroy（兜底）与 __poll/
 // __select 唤醒后的兄弟清理（iohook.c）调用。无锁：见 datstu.c 线程纪律。
@@ -261,7 +281,7 @@ void netpoller_evwatcher_cb(evutil_socket_t fd, short events, void* arg) {
     // evdata 不在此释放（无锁纪律：只有该 fiber 的 machine 线程释放它）。
     // 标记 DONE，留给下一次 drain；fiber 已销毁则弃置给 GC 回收。
     crn_npreg_done(d);
-    if (crn_ref_dec(&d->refs)) { evdata_free(d); }
+    if (crn_ref_dec(&d->refs)) { evdata_free_evwatcher_cb(d); }
 }
 
 extern void crn_pre_gclock_proc(const char* funcname);
@@ -292,7 +312,7 @@ void netpoller_readfd(evutil_socket_t fd, int ytype, fiber* gr) {
         crn_npreg_undo(gr, d); // 撤销登记（弹出链头）
         lwarn("add error %d %" PRId64 " %d\n", rv, (int64_t)fd, gr->id);
         event_free(evt);
-        evdata_free(d);
+        evdata_free_readfd_add_err(d);
         // assert(rv == 0);
         return;
     }
@@ -327,7 +347,7 @@ void netpoller_writefd(evutil_socket_t fd, int ytype, fiber* gr) {
         crn_npreg_undo(gr, d); // 撤销登记（弹出链头）
         lwarn("add error %d %" PRId64 " %d\n", rv, (int64_t)fd, gr->id);
         event_free(evt);
-        evdata_free(d);
+        evdata_free_writefd_add_err(d);
         // assert(rv == 0);
         return;
     }
@@ -361,7 +381,7 @@ void netpoller_timer(int64_t ns, int ytype, fiber* gr) {
         crn_npreg_undo(gr, d); // 撤销登记（弹出链头）
         lwarn("add error %d %" PRId64 " %d\n", rv, ns, gr->id);
         event_free(tmer);
-        evdata_free(d);
+        evdata_free_timer_add_err(d);
         // assert(rv == 0);
         return;
     }
@@ -426,7 +446,7 @@ void evdns_resolv_cbproc(int errcode, struct evutil_addrinfo *addr, void *ptr)
     int nprv = crn_npreg_claim(d);
     if (nprv == 0) {
         // DNS 的 event 引用由本回调归还（cancel 之后回调仍会运行）
-        if (crn_ref_dec(&d->refs)) { evdata_free(d); }
+        if (crn_ref_dec(&d->refs)) { evdata_free_dns_claim0(d); }
         return;
     }
     fiber* gr = (fiber*)d->data;
@@ -456,7 +476,7 @@ void evdns_resolv_cbproc(int errcode, struct evutil_addrinfo *addr, void *ptr)
         lwarn("oops, seems gr gone %d\n", grid);
         if (resout != nilptr) { freeaddrinfo(resout); }
         crn_npreg_done(d);
-        if (crn_ref_dec(&d->refs)) { evdata_free(d); }
+        if (crn_ref_dec(&d->refs)) { evdata_free_dns_grgone(d); }
         return;
     }
     // void* chkderef = *resout2; // FIXME deref crash
@@ -465,7 +485,7 @@ void evdns_resolv_cbproc(int errcode, struct evutil_addrinfo *addr, void *ptr)
     // linfo("resolved resume %d\n", grid);
     crn_npreg_done(d);
     crn_procer_resume_one(dd, ytype, grid, mcid);
-    if (crn_ref_dec(&d->refs)) { evdata_free(d); }
+    if (crn_ref_dec(&d->refs)) { evdata_free_dns_done(d); }
 }
 
 // addr call free
