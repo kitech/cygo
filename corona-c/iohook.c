@@ -120,6 +120,8 @@ shutdown_t shutdown_f = NULL;
 getsockname_t getsockname_f = NULL;
 getpeername_t getpeername_f = NULL;
 getifaddrs_t getifaddrs_f = NULL;
+gethostbyname_t gethostbyname_f = NULL;
+gethostbyname2_t gethostbyname2_f = NULL;
 #endif
 
 
@@ -1512,6 +1514,132 @@ int nanosleep$NOCANCEL(const struct timespec *req, struct timespec *rem)
 }
 #endif
 
+#if defined(LIBGO_SYS_Macos)
+typedef struct crn_hentbox {
+    struct hostent he;
+    char *aliases[1];
+    char *addr_list[9];
+    unsigned char addrs[8][16];
+    char name[256];
+} crn_hentbox;
+
+static __thread int g_dns_key;
+
+static void crn_set_herrno_from_gai(int rv)
+{
+    switch (rv) {
+        case EAI_AGAIN:
+            h_errno = TRY_AGAIN;
+            break;
+        case EAI_FAIL:
+        case EAI_SYSTEM:
+            h_errno = NO_RECOVERY;
+            break;
+        default:
+            h_errno = HOST_NOT_FOUND;
+            break;
+    }
+}
+
+static struct hostent* crn_hostent_from_addrinfo(const char *name, int af,
+                                                 struct addrinfo *res)
+{
+    crn_hentbox *box = crn_fiber_getspec(&g_dns_key);
+    if (box == NULL) {
+        box = crn_gc_malloc(sizeof(*box));
+        if (box == NULL) { return NULL; }
+        crn_fiber_setspec(&g_dns_key, box);
+    }
+    memset(box, 0, sizeof(*box));
+
+    const char *canon = name;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        if (ai->ai_family == af && ai->ai_canonname != NULL &&
+            ai->ai_canonname[0] != '\0') {
+            canon = ai->ai_canonname;
+            break;
+        }
+    }
+    if (canon == NULL) { canon = ""; }
+    strncpy(box->name, canon, sizeof(box->name) - 1);
+    box->he.h_name = box->name;
+    box->he.h_aliases = box->aliases;
+    box->he.h_addrtype = af;
+    box->he.h_length = (af == AF_INET6) ? 16 : 4;
+
+    int n = 0;
+    for (struct addrinfo *ai = res; ai != NULL && n < 8; ai = ai->ai_next) {
+        if (ai->ai_family != af || ai->ai_addr == NULL) { continue; }
+        if (af == AF_INET) {
+            if (ai->ai_addrlen < sizeof(struct sockaddr_in)) { continue; }
+            memcpy(box->addrs[n], &((struct sockaddr_in *)ai->ai_addr)->sin_addr, 4);
+        } else {
+            if (ai->ai_addrlen < sizeof(struct sockaddr_in6)) { continue; }
+            memcpy(box->addrs[n], &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr, 16);
+        }
+        box->addr_list[n] = (char *)box->addrs[n];
+        n++;
+    }
+    box->addr_list[n] = NULL;
+    if (n == 0) { return NULL; }
+    box->he.h_addr_list = box->addr_list;
+    return &box->he;
+}
+
+struct hostent* gethostbyname(const char* name)
+{
+    if (!gethostbyname_f) initHook();
+    if (!gethostbyname_f) { h_errno = NO_RECOVERY; return NULL; }
+    if (!crn_in_procer() || name == NULL || name[0] == '\0') {
+        return gethostbyname_f(name);
+    }
+
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_CANONNAME;
+    int rv = getaddrinfo(name, NULL, &hints, &res);
+    if (rv != 0 || res == NULL) {
+        if (res != NULL) { freeaddrinfo(res); }
+        crn_set_herrno_from_gai(rv);
+        return NULL;
+    }
+    struct hostent *he = crn_hostent_from_addrinfo(name, AF_INET, res);
+    freeaddrinfo(res);
+    if (he == NULL) { h_errno = NO_DATA; }
+    return he;
+}
+
+struct hostent* gethostbyname2(const char* name, int af)
+{
+    if (!gethostbyname2_f) initHook();
+    if (!gethostbyname2_f) { h_errno = NO_RECOVERY; return NULL; }
+    if (!crn_in_procer() || name == NULL || name[0] == '\0' ||
+        (af != AF_INET && af != AF_INET6)) {
+        return gethostbyname2_f(name, af);
+    }
+
+    struct addrinfo hints;
+    struct addrinfo *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = af;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_CANONNAME;
+    int rv = getaddrinfo(name, NULL, &hints, &res);
+    if (rv != 0 || res == NULL) {
+        if (res != NULL) { freeaddrinfo(res); }
+        crn_set_herrno_from_gai(rv);
+        return NULL;
+    }
+    struct hostent *he = crn_hostent_from_addrinfo(name, af, res);
+    freeaddrinfo(res);
+    if (he == NULL) { h_errno = NO_DATA; }
+    return he;
+}
+#endif
+
 unsigned int sleep(unsigned int seconds)
 {
     if (g_hooked_fncnt < 0) g_hooked_fncnt--;
@@ -2160,6 +2288,8 @@ static int doInitHook()
         getsockname_f = (getsockname_t)dlsym(RTLD_NEXT, "getsockname");
         getpeername_f = (getpeername_t)dlsym(RTLD_NEXT, "getpeername");
         getifaddrs_f = (getifaddrs_t)dlsym(RTLD_NEXT, "getifaddrs");
+        gethostbyname_f = (gethostbyname_t)dlsym(RTLD_NEXT, "gethostbyname");
+        gethostbyname2_f = (gethostbyname2_t)dlsym(RTLD_NEXT, "gethostbyname2");
 #endif
         sleep_f = (sleep_t)dlsym(RTLD_NEXT, "sleep");
         usleep_f = (usleep_t)dlsym(RTLD_NEXT, "usleep");
@@ -2407,6 +2537,8 @@ static void crn_rebind_libc_symbols(void)
         { "pread$NOCANCEL", (void *)pread$NOCANCEL, &orig_slot },
         { "pwrite$NOCANCEL", (void *)pwrite$NOCANCEL, &orig_slot },
         { "nanosleep$NOCANCEL", (void *)nanosleep$NOCANCEL, &orig_slot },
+        { "gethostbyname", (void *)gethostbyname, &orig_slot },
+        { "gethostbyname2", (void *)gethostbyname2, &orig_slot },
     };
 
     int rv = rebind_symbols_image(header, _dyld_get_image_vmaddr_slide(0),

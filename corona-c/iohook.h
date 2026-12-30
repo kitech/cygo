@@ -214,6 +214,12 @@ extern getpeername_t getpeername_f;
 
 typedef int (*getifaddrs_t)(struct ifaddrs **ifap);
 extern getifaddrs_t getifaddrs_f;
+
+typedef struct hostent *(*gethostbyname_t)(const char *name);
+extern gethostbyname_t gethostbyname_f;
+
+typedef struct hostent *(*gethostbyname2_t)(const char *name, int af);
+extern gethostbyname2_t gethostbyname2_f;
 #endif
 
 typedef int(*accept_t)(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
